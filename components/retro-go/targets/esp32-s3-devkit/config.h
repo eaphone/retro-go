@@ -25,12 +25,24 @@
  * Storage                                                                  *
  ****************************************************************************/
 #define RG_STORAGE_ROOT             "/sd"
-#define RG_STORAGE_SDSPI_HOST       SPI3_HOST
-#define RG_STORAGE_SDSPI_SPEED      SDMMC_FREQ_DEFAULT
-#define RG_GPIO_SDSPI_MISO          GPIO_NUM_2
-#define RG_GPIO_SDSPI_MOSI          GPIO_NUM_39
-#define RG_GPIO_SDSPI_CLK           GPIO_NUM_1
-#define RG_GPIO_SDSPI_CS            GPIO_NUM_38
+//#define SD_USE_SPI                   0 
+#ifdef SD_USE_SPI
+    #define RG_STORAGE_SDSPI_HOST       SPI3_HOST
+    #define RG_STORAGE_SDSPI_SPEED      SDMMC_FREQ_DEFAULT
+    #define RG_GPIO_SDSPI_MISO          GPIO_NUM_2
+    #define RG_GPIO_SDSPI_MOSI          GPIO_NUM_39
+    #define RG_GPIO_SDSPI_CLK           GPIO_NUM_1
+    #define RG_GPIO_SDSPI_CS            GPIO_NUM_38
+#else
+    #define RG_STORAGE_SDMMC_HOST       SDMMC_HOST_SLOT_1
+    #define RG_STORAGE_SDMMC_SPEED      SDMMC_FREQ_HIGHSPEED
+    #define RG_GPIO_SDMMC_CLK           GPIO_NUM_44
+    #define RG_GPIO_SDMMC_CMD	        GPIO_NUM_43
+    #define RG_GPIO_SDMMC_D0	        GPIO_NUM_42
+    #define RG_GPIO_SDMMC_D1	        GPIO_NUM_41
+    #define RG_GPIO_SDMMC_D2	        GPIO_NUM_1
+    #define RG_GPIO_SDMMC_D3	        GPIO_NUM_2
+#endif
 // #define RG_STORAGE_SDMMC_HOST       SDMMC_HOST_SLOT_1
 // #define RG_STORAGE_SDMMC_SPEED      SDMMC_FREQ_DEFAULT
 // #define RG_STORAGE_FLASH_PARTITION  "vfs"
@@ -42,11 +54,11 @@
 #define RG_AUDIO_USE_INT_DAC        0   // 0 = Disable, 1 = GPIO25, 2 = GPIO26, 3 = Both
 #define RG_AUDIO_USE_EXT_DAC        1   // 0 = Disable, 1 = Enable
 #define RG_AUDIO_USE_BUZZER_PIN     0   // See drivers/audio/buzzer.c for details
-#define RG_GPIO_SND_I2S_BCK         GPIO_NUM_43
-#define RG_GPIO_SND_I2S_WS          GPIO_NUM_42
-#define RG_GPIO_SND_I2S_DATA        GPIO_NUM_44
-#define RG_GPIO_MIC_DATA            GPIO_NUM_41
-#define RG_GPIO_MIC_CLK             GPIO_NUM_40
+#define RG_GPIO_SND_I2S_BCK         GPIO_NUM_13
+#define RG_GPIO_SND_I2S_WS          GPIO_NUM_17
+#define RG_GPIO_SND_I2S_DATA        GPIO_NUM_38
+#define RG_GPIO_MIC_DATA            GPIO_NUM_40
+#define RG_GPIO_MIC_CLK             GPIO_NUM_39
 // #define RG_GPIO_SND_AMP_ENABLE      18
 
 /****************************************************************************
@@ -137,9 +149,9 @@
 /****************************************************************************
  * Net                                                                      *
  ****************************************************************************/
-#define RG_NET_SCK                  GPIO_NUM_13
-#define RG_NET_CS                   GPIO_NUM_12
-#define RG_NET_MOSI                 GPIO_NUM_46
-#define RG_NET_MISO                 GPIO_NUM_3
-#define RG_NET_HS                   GPIO_NUM_17
+#define RG_NET_SCK                  GPIO_NUM_45
+#define RG_NET_CS                   GPIO_NUM_3
+#define RG_NET_MOSI                 GPIO_NUM_NC
+#define RG_NET_MISO                 GPIO_NUM_12
+#define RG_NET_HS                   GPIO_NUM_NC
 #define FRAME_BUFFER_SIZE           1024

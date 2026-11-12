@@ -183,8 +183,7 @@ void sms_main(void)
     #ifdef COPLAY_ENABLED
         // If coplay is active, send frame to client and get P2 input
         if (coplay_active) {
-            rg_coplay_send_frame((uint16_t *)bitmap.data,
-                bitmap.width, bitmap.height, &coplay_p2_input);
+            rg_coplay_send_surface(currentUpdate, &coplay_p2_input);
         }
     #endif
 

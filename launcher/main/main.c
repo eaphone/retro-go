@@ -506,8 +506,8 @@ static rg_gui_event_t switch_aiagent_cb(rg_gui_option_t *option, rg_gui_event_t 
 
 static void about_handler(rg_gui_option_t *dest)
 {
-    *dest++ = (rg_gui_option_t){0, _("Build CRC cache"), NULL, RG_DIALOG_FLAG_NORMAL, &prebuild_cache_cb};
-    *dest++ = (rg_gui_option_t){0, _("Update Retro-Go"), NULL, RG_DIALOG_FLAG_NORMAL, &updater_cb};
+    //*dest++ = (rg_gui_option_t){0, _("Build CRC cache"), NULL, RG_DIALOG_FLAG_NORMAL, &prebuild_cache_cb};
+    //*dest++ = (rg_gui_option_t){0, _("Update Retro-Go"), NULL, RG_DIALOG_FLAG_NORMAL, &updater_cb};
     *dest++ = (rg_gui_option_t){0, _("Switch to aiAgent"), NULL, RG_DIALOG_FLAG_NORMAL, &switch_aiagent_cb};
     #ifdef COPLAY_ENABLED
     *dest++ = (rg_gui_option_t){0, _("CoPlay Client"), NULL, RG_DIALOG_FLAG_NORMAL, &coplay_client_cb};

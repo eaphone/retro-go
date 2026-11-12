@@ -205,8 +205,7 @@ void app_main(void)
     #ifdef COPLAY_ENABLED
         // If coplay is active, send frame to client and get P2 input
         if (coplay_active) {
-            rg_coplay_send_frame((uint16_t *)currentUpdate->data,
-                GBA_SCREEN_WIDTH, GBA_SCREEN_HEIGHT, &coplay_p2_input);
+            rg_coplay_send_surface(currentUpdate, &coplay_p2_input);
         }
     #endif
 

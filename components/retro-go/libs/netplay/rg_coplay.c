@@ -1,50 +1,54 @@
 /*
- * rg_coplay.c - CoPlay SPI Direct-Connect Multiplayer
+ * rg_coplay.c - CoPlay SPI direct-connect multiplayer
  *
- * Connects two ESP32-P4 devices via SPI for 2-player gaming.
- * Host sends frame data, client receives and displays.
- * Client sends gamepad input to host for P2 control.
+ * Host (SPI master) sends RGB565 frames to the client (SPI slave).
+ * The client sends its gamepad state back in the same transactions.
  *
  * Protocol:
- *   Full-duplex SPI at 40MHz.
- *   Each transaction is a packet: [4-byte header][payload].
- *   Frame data (153600 bytes) is sent in chunks of COPLAY_CHUNK_SIZE.
- *   After frame is complete, host sends INPUT_POLL to get client input.
- *   During frame chunks, client's tx_buffer is all zeros.
+ *   - Handshake: 8-byte header-only packet (host HANDSHAKE, client ACK).
+ *   - Frame header: 8 bytes: 'C','P', width(le16), height(le16), seq, 0.
+ *     The client puts its gamepad state in the first two TX bytes.
+ *   - Frame data: N transactions of COPLAY_CHUNK_SIZE bytes (last one shorter).
+ *     The client's TX carries the gamepad state in the first two bytes.
+ *
+ * The client queues several chunk transactions ahead so the host can stream
+ * chunks back-to-back without losing the beginning of the next chunk.
  */
 
 #include "rg_system.h"
 #include "rg_coplay.h"
 #include "rg_display.h"
 #include "rg_input.h"
+#include "sdkconfig.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include <driver/spi_master.h>
 #include <driver/spi_slave.h>
 #include <driver/gpio.h>
-#include "soc/usb_serial_jtag_reg.h"
+#include <esp_heap_caps.h>
 #include "hal/usb_serial_jtag_ll.h"
 
 #if defined(RG_NET_SPI_HOST)
 
 // ---------------------------------------------------------------------------
-// Debug logging
+// Configuration
 // ---------------------------------------------------------------------------
-#ifndef RG_COPLAY_LOG
-#define RG_COPLAY_LOG(...)  // Disable by default, enable with RG_LOGI
+#ifndef COPLAY_SPI_SPEED_HZ
+#define COPLAY_SPI_SPEED_HZ         (20 * 1000 * 1000)
 #endif
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-#define COPLAY_NUM_CHUNKS   ((COPLAY_FRAME_SIZE + COPLAY_CHUNK_SIZE - 1) / COPLAY_CHUNK_SIZE)
-#define COPLAY_TIMEOUT_MS   1000
-#define COPLAY_RETRY_MS     10
-#define COPLAY_HANDSHAKE_RETRIES 50
+#define COPLAY_QUEUE_DEPTH          3
+#define COPLAY_TIMEOUT_MS           1000
+#define COPLAY_HEADER_BYTES         8
+#define COPLAY_FRAME_HDR_BYTES      16
+#define COPLAY_PALETTE_BYTES        512
+#define COPLAY_FRAME_HDR_TOTAL      (COPLAY_FRAME_HDR_BYTES + COPLAY_PALETTE_BYTES)
+#define COPLAY_MAGIC0               'C'
+#define COPLAY_MAGIC1               'P'
 
-// GPIO levels for handshake signal
-#define HS_IDLE     0
-#define HS_ACTIVE   1
+#define HS_IDLE                     0
+#define HS_ACTIVE                   1
 
 // ---------------------------------------------------------------------------
 // State
@@ -52,225 +56,94 @@
 static bool coplay_initialized = false;
 static bool coplay_connected = false;
 
-// Pin debug info
-typedef struct {
-    const char *name;
-    gpio_num_t num;
-} debug_pin_t;
+static spi_device_handle_t spi_host_handle;
+static spi_host_device_t spi_host = RG_NET_SPI_HOST;
 
-static const debug_pin_t debug_pins[] = {
-    {"SCK",  RG_NET_SCK},
-    {"CS",   RG_NET_CS},
-    {"MOSI", RG_NET_MOSI},
-    {"MISO", RG_NET_MISO},
-    {"HS",   RG_NET_HS},
-};
-#define DEBUG_PIN_COUNT (sizeof(debug_pins) / sizeof(debug_pins[0]))
+static coplay_gamepad_t client_pending_input = 0;
+static uint8_t frame_seq = 0;
 
-// Manual pin control state
-#define PIN_MODE_AUTO     0  // SPI driver controls this pin
-#define PIN_MODE_INPUT    1  // Manually set as input (high-Z)
-#define PIN_MODE_OUT_HIGH 2  // Manually driven HIGH
-#define PIN_MODE_OUT_LOW  3  // Manually driven LOW
+// Host-side packed frame (only used when the source surface is not packed).
+static uint8_t *host_frame_buf;
+// Palette converted to RGB565 little-endian for the client's surface.
+static uint16_t client_palette[256];
 
-static int selected_pin_idx = 0;
-static int pin_modes[DEBUG_PIN_COUNT] = {PIN_MODE_AUTO};
+static inline uint16_t swap16(uint16_t v)
+{
+    return (uint16_t)((v << 8) | (v >> 8));
+}
+
+// DMA-capable bounce buffers for the client. The display surface may live in
+// PSRAM, and SPI slave DMA into PSRAM is not something we want to rely on.
+static uint8_t *client_tx_buf;
+static uint8_t *client_rx_buf[COPLAY_QUEUE_DEPTH];
+static spi_slave_transaction_t client_trans[COPLAY_QUEUE_DEPTH];
 
 // ---------------------------------------------------------------------------
-// Pin status display
+// USB Serial/JTAG pad handling
 // ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
-// Release USB Serial/JTAG control over GPIO24/25 so they can be used as
-// normal GPIO (e.g., SPI MOSI/MISO).
-//
-// On ESP32-P4, GPIO24 = USB D-, GPIO25 = USB D+.
-// The USB D+ pin has an internal pull-up that keeps it HIGH by default.
-// We must:
-//   1. Disable the USB D+ pull-up resistor
-//   2. Reset both pins via gpio_reset_pin() so GPIO matrix takes over
-//
-// WARNING: After calling this, USB Serial/JTAG console will STOP WORKING.
-// You'll need to use UART for serial output, or re-enable USB before flashing.
-// ---------------------------------------------------------------------------
+static bool net_uses_usb_pins(void)
+{
+#if CONFIG_IDF_TARGET_ESP32S3
+    // GPIO19 = USB D-, GPIO20 = USB D+
+    return (RG_NET_MOSI == 19 || RG_NET_MISO == 19 ||
+            RG_NET_MOSI == 20 || RG_NET_MISO == 20);
+#elif CONFIG_IDF_TARGET_ESP32P4
+    // GPIO24 = USB D-, GPIO25 = USB D+
+    return (RG_NET_MOSI == 24 || RG_NET_MISO == 24 ||
+            RG_NET_MOSI == 25 || RG_NET_MISO == 25);
+#else
+    return false;
+#endif
+}
+
 static void usb_pins_release(void)
 {
+#if SOC_USB_SERIAL_JTAG_SUPPORTED
+    if (net_uses_usb_pins()) {
+        RG_LOGI("coplay: releasing USB pads (GPIO%d/%d -> GPIO)",
+                RG_NET_MOSI, RG_NET_MISO);
+
+        // Disconnect the USB PHY from the pads: this is the step that actually
+        // frees D+/D- (gpio_reset_pin alone leaves the PHY attached).
+        usb_serial_jtag_ll_phy_enable_pad(false);
+
+        // Make sure no USB pull-up/pull-down fights the GPIO/SPI signal.
+        usb_serial_jtag_pull_override_vals_t no_pulls = {0};
+        usb_serial_jtag_ll_phy_enable_pull_override(&no_pulls);
+
+        rg_task_delay(5);
+    }
+#endif
+
     gpio_reset_pin(RG_NET_MOSI);
     gpio_reset_pin(RG_NET_MISO);
     gpio_reset_pin(RG_NET_SCK);
     gpio_reset_pin(RG_NET_CS);
     gpio_reset_pin(RG_NET_HS);
-
-    // Step 1: Disable USB D+ internal pull-up (this is what keeps GPIO25 HIGH)
-    SET_PERI_REG_MASK(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_PAD_PULL_OVERRIDE);
-    CLEAR_PERI_REG_MASK(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DP_PULLUP);
-
-    // Also disable D- pull if present
-    CLEAR_PERI_REG_MASK(USB_SERIAL_JTAG_CONF0_REG, USB_SERIAL_JTAG_DM_PULLUP);
-
-    // Small delay for register write to take effect
-    rg_task_delay(10);
-
-    // Step 2: Reset both pins so GPIO driver takes full control
-    gpio_reset_pin(RG_NET_MOSI); // GPIO25 / USB D+
-    gpio_reset_pin(RG_NET_MISO); // GPIO24 / USB D-
-
-    RG_LOGI("coplay: USB Serial/JTAG pins released (GPIO%d/%d now free)",
-            RG_NET_MOSI, RG_NET_MISO);
 }
 
-// Apply manual control mode to a pin
-static void apply_pin_mode(int idx)
+static void usb_pins_restore(void)
 {
-    gpio_num_t num = debug_pins[idx].num;
-    switch (pin_modes[idx]) {
-        case PIN_MODE_AUTO:
-            // Reset to default — SPI driver will reconfigure on next init/transaction
-            gpio_reset_pin(num);
-            break;
-        case PIN_MODE_INPUT:
-            gpio_set_direction(num, GPIO_MODE_INPUT);
-            gpio_set_pull_mode(num, GPIO_FLOATING);
-            break;
-        case PIN_MODE_OUT_HIGH:
-            gpio_set_direction(num, GPIO_MODE_OUTPUT);
-            gpio_set_pull_mode(num, GPIO_FLOATING);
-            gpio_set_level(num, 1);
-            break;
-        case PIN_MODE_OUT_LOW:
-            gpio_set_direction(num, GPIO_MODE_OUTPUT);
-            gpio_set_pull_mode(num, GPIO_FLOATING);
-            gpio_set_level(num, 0);
-            break;
-    }
+#if SOC_USB_SERIAL_JTAG_SUPPORTED
+    if (!net_uses_usb_pins())
+        return;
+
+    gpio_set_direction(RG_NET_MOSI, GPIO_MODE_INPUT);
+    gpio_set_pull_mode(RG_NET_MOSI, GPIO_FLOATING);
+    gpio_set_direction(RG_NET_MISO, GPIO_MODE_INPUT);
+    gpio_set_pull_mode(RG_NET_MISO, GPIO_FLOATING);
+
+    usb_serial_jtag_ll_phy_disable_pull_override();
+    usb_serial_jtag_ll_phy_enable_pad(true);
+
+    RG_LOGI("coplay: USB pads restored");
+#endif
 }
-
-static void draw_pin_status(bool is_client, const char *title)
-{
-    char buf[64];
-    int y;
-
-    // Title bar
-    rg_display_clear(C_BLACK);
-    snprintf(buf, sizeof(buf), "%s", title);
-    rg_gui_draw_text(0, 4, 320, buf, C_CYAN, C_BLACK, RG_TEXT_ALIGN_CENTER);
-
-    // Subtitle with instructions
-    rg_gui_draw_text(0, 20, 320,
-        "UP/DOWN=select | A=HIGH | B=LOW | SEL=Input(auto) | START=All Auto",
-        C_SILVER, C_BLACK, RG_TEXT_ALIGN_CENTER);
-
-    // Column headers
-    y = 38;
-    rg_gui_draw_text(2, y, 316, "PIN   GPIO   LEVEL   CTRL-MODE",
-                     C_YELLOW, C_BLACK, 0);
-    y += 14;
-    rg_gui_draw_text(2, y, 316, "----  -----  ------  ------------",
-                     C_DARK_GRAY, C_BLACK, 0);
-    y += 18;
-
-    // Each pin row
-    for (int i = 0; i < DEBUG_PIN_COUNT; i++) {
-        int level = gpio_get_level(debug_pins[i].num);
-        bool selected = (i == selected_pin_idx);
-
-        // Row background — selected gets bright highlight
-        int row_h = 24;
-        rg_color_t row_bg;
-        if (selected) {
-            row_bg = 0x0020; // dark blue highlight
-        } else if (level != 0) {
-            row_bg = 0x1008; // subtle red tint when HIGH
-        } else {
-            row_bg = C_BLACK;
-        }
-        // Draw selection border
-        if (selected) {
-            rg_gui_draw_rect(1, y - 1, 318, row_h, 2, C_CYAN, row_bg);
-        }
-
-        // Selection arrow
-        snprintf(buf, sizeof(buf), "%s %-4s", selected ? ">" : " ", debug_pins[i].name);
-        rg_gui_draw_text(6, y + 2, 90, buf, selected ? C_CYAN : C_GREEN, row_bg, 0);
-
-        // GPIO number
-        snprintf(buf, sizeof(buf), "%2d", debug_pins[i].num);
-        rg_gui_draw_text(72, y + 2, 36, buf, C_WHITE, row_bg, 0);
-
-        // Level: HIGH/LOW with color
-        const char *lvl_str = level ? "HIGH" : "LOW ";
-        rg_color_t lvl_color = level ? C_RED : C_BLUE;
-        rg_gui_draw_text(110, y + 2, 48, lvl_str, lvl_color, row_bg, RG_TEXT_BIGGER);
-
-        // Visual indicator bar
-        int bar_x = 164;
-        int bar_w = 70;
-        int bar_h = 18;
-        rg_gui_draw_rect(bar_x, y + 2, bar_w, bar_h, 1, C_GRAY, C_BLACK);
-        if (level) {
-            rg_gui_draw_rect(bar_x + 2, y + 4, bar_w - 4, bar_h - 4, 0, C_RED, C_RED);
-        } else {
-            rg_gui_draw_rect(bar_x + 2, y + 4, bar_w - 4, bar_h - 4, 0, C_DARK_BLUE, C_DARK_BLUE);
-        }
-
-        // Control mode text
-        const char *mode_str;
-        rg_color_t mode_color;
-        switch (pin_modes[i]) {
-            case PIN_MODE_OUT_HIGH: mode_str = "FORCE HI"; mode_color = C_RED; break;
-            case PIN_MODE_OUT_LOW:  mode_str = "FORCE LO"; mode_color = C_BLUE; break;
-            case PIN_MODE_INPUT:    mode_str = "INPUT(Z)"; mode_color = C_YELLOW; break;
-            default:                mode_str = "AUTO(SPI)"; mode_color = C_DARK_GRAY; break;
-        }
-        rg_gui_draw_text(240, y + 2, 76, mode_str, mode_color, row_bg, 0);
-
-        y += row_h;
-    }
-
-    // Connection status line at bottom
-    y += 8;
-    const char *status;
-    rg_color_t st_color;
-    if (is_client) {
-        status = "Status: Pin Debug Mode (no SPI active)";
-        st_color = C_CYAN;
-    } else {
-        status = "Status: Pin Debug Mode (no SPI active)";
-        st_color = C_ORANGE;
-    }
-    rg_gui_draw_text(0, y, 320, status, st_color, C_BLACK, RG_TEXT_ALIGN_CENTER);
-
-    // Mode label
-    y += 14;
-    snprintf(buf, sizeof(buf), "Role: %s", is_client ? "CLIENT (Slave)" : "HOST (Master)");
-    rg_gui_draw_text(0, y, 320, buf, C_WHITE, C_BLACK, RG_TEXT_ALIGN_CENTER);
-
-    // Tip line
-    y += 14;
-    snprintf(buf, sizeof(buf), "[%s] sel=%d mode=%d",
-             debug_pins[selected_pin_idx].name,
-             debug_pins[selected_pin_idx].num,
-             pin_modes[selected_pin_idx]);
-    rg_gui_draw_text(0, y, 320, buf, C_DARK_GRAY, C_BLACK, RG_TEXT_ALIGN_CENTER);
-
-    rg_display_sync();
-}
-
-// Host-side handles
-static spi_device_handle_t spi_host_handle;
-static spi_host_device_t spi_host = RG_NET_SPI_HOST;
-
-// Client-side
-static bool is_client = false;
-static coplay_gamepad_t client_pending_input = 0;
-static bool client_input_dirty = false;
-
-// Frame buffer for client (DMA-capable)
-
 
 // ---------------------------------------------------------------------------
-// Packet helpers
+// Small helpers
 // ---------------------------------------------------------------------------
-static inline void build_header(uint8_t *buf, uint8_t type, uint8_t seq, uint16_t len)
+static void build_header(uint8_t *buf, uint8_t type, uint8_t seq, uint16_t len)
 {
     buf[0] = type;
     buf[1] = seq;
@@ -278,160 +151,45 @@ static inline void build_header(uint8_t *buf, uint8_t type, uint8_t seq, uint16_
     buf[3] = (len >> 8) & 0xFF;
 }
 
-static inline void parse_header(const uint8_t *buf, uint8_t *type, uint8_t *seq, uint16_t *len)
+static bool host_handshake(uint8_t *resp)
 {
-    *type = buf[0];
-    *seq = buf[1];
-    *len = buf[2] | ((uint16_t)buf[3] << 8);
+    uint8_t tx[COPLAY_HEADER_BYTES] = {0};
+    build_header(tx, COPLAY_PKT_HANDSHAKE, 0, 0);
+    memset(resp, 0, COPLAY_HEADER_BYTES);
+
+    spi_transaction_t t = {
+        .length = COPLAY_HEADER_BYTES * 8,
+        .tx_buffer = tx,
+        .rx_buffer = resp,
+    };
+    return spi_device_transmit(spi_host_handle, &t) == ESP_OK;
 }
 
-// ---------------------------------------------------------------------------
-// General-purpose SPI transaction (full-duplex)
-// ---------------------------------------------------------------------------
-static bool spi_transact(const void *tx_data, size_t tx_len,
-                         void *rx_data, size_t rx_len, int timeout_ms)
+static bool client_handshake(uint8_t *resp)
 {
-    if (is_client) {
-        // Client mode (slave)
-        spi_slave_transaction_t t = {
-            .length = (tx_len > rx_len ? tx_len : rx_len) * 8,
-            .tx_buffer = tx_data,
-            .rx_buffer = rx_data,
-        };
-        esp_err_t ret = spi_slave_transmit(spi_host, &t, timeout_ms > 0
-            ? pdMS_TO_TICKS(timeout_ms) : portMAX_DELAY);
-        return ret == ESP_OK;
-    } else {
-        // Host mode (master)
-        spi_transaction_t t = {
-            .length = (tx_len > rx_len ? tx_len : rx_len) * 8,
-            .tx_buffer = tx_data,
-            .rx_buffer = rx_data,
-            .flags = 0, // Full-duplex
-        };
-        esp_err_t ret = spi_device_transmit(spi_host_handle, &t);
-        return ret == ESP_OK;
-    }
-}
+    uint8_t tx[COPLAY_HEADER_BYTES] = {0};
+    build_header(tx, COPLAY_PKT_HANDSHAKE_ACK, 0, 0);
+    memset(resp, 0, COPLAY_HEADER_BYTES);
 
-// ---------------------------------------------------------------------------
-// Host: send one SPI packet with header + payload, receive response
-// ---------------------------------------------------------------------------
-static bool host_send_packet(uint8_t type, uint8_t seq,
-                              const void *payload, uint16_t payload_len,
-                              void *rx_buf, uint16_t rx_buf_len)
-{
-    size_t total_tx = COPLAY_HDR_SIZE + payload_len;
-    size_t total_rx = rx_buf_len > 0 ? COPLAY_HDR_SIZE + rx_buf_len : 4; // at least 4 bytes
-
-    // Use stack for small packets, heap for large
-    uint8_t tx_buf[512];
-    uint8_t *tx_ptr = tx_buf;
-    uint8_t *rx_ptr = NULL;
-
-    uint8_t rx_stack[64];
-    rx_ptr = (total_rx <= sizeof(rx_stack)) ? rx_stack : malloc(total_rx);
-    if (total_tx > sizeof(tx_buf)) {
-        tx_ptr = malloc(total_tx);
-    }
-
-    if (!tx_ptr || (!rx_ptr && total_rx > 0)) {
-        if (tx_ptr && tx_ptr != tx_buf) free(tx_ptr);
-        if (rx_ptr && rx_ptr != rx_stack) free(rx_ptr);
-        return false;
-    }
-
-    build_header(tx_ptr, type, seq, payload_len);
-    if (payload && payload_len > 0) {
-        memcpy(tx_ptr + COPLAY_HDR_SIZE, payload, payload_len);
-    }
-
-    memset(rx_ptr, 0, total_rx);
-
-    bool ok = spi_transact(tx_ptr, total_tx, rx_ptr, total_rx, COPLAY_TIMEOUT_MS);
-
-    if (ok && rx_buf && rx_buf_len > 0 && total_rx >= COPLAY_HDR_SIZE) {
-        // Parse response header
-        uint8_t rtype, rseq;
-        uint16_t rlen;
-        parse_header(rx_ptr, &rtype, &rseq, &rlen);
-        uint16_t copy_len = (rlen < rx_buf_len) ? rlen : rx_buf_len;
-        if (rlen > 0 && copy_len > 0) {
-            memcpy(rx_buf, rx_ptr + COPLAY_HDR_SIZE, copy_len);
-        }
-        // Return the response type via the first byte of rx_buf if enough space
-        if (rx_buf_len >= 1) {
-            ((uint8_t *)rx_buf)[0] = rtype;
-        }
-    }
-
-    if (tx_ptr && tx_ptr != tx_buf) free(tx_ptr);
-    if (rx_ptr && rx_ptr != rx_stack) free(rx_ptr);
-
-    return ok;
-}
-
-// ---------------------------------------------------------------------------
-// Client: receive one SPI packet
-// ---------------------------------------------------------------------------
-static bool client_recv_packet(uint8_t *type, uint8_t *seq, void *payload, uint16_t *payload_len)
-{
-    uint8_t hdr_buf[COPLAY_HDR_SIZE];
-    uint8_t response[64];
-
-    // Wait for host to send something
-    build_header(response, COPLAY_PKT_HANDSHAKE_ACK, 0, 0);
-    memset(hdr_buf, 0, sizeof(hdr_buf));
-
-    if (!spi_transact(response, 4, hdr_buf, 4, COPLAY_TIMEOUT_MS)) {
-        return false;
-    }
-
-    parse_header(hdr_buf, type, seq, payload_len);
-
-    // If there's a payload, receive it in a second transaction
-    if (*payload_len > 0 && payload) {
-        uint16_t to_read = (*payload_len < 65535) ? *payload_len : 65535;
-        uint16_t chunks = (to_read + COPLAY_CHUNK_SIZE - 1) / COPLAY_CHUNK_SIZE;
-        uint8_t *p = (uint8_t *)payload;
-
-        // Client: send gamepad state in tx_buffer of each chunk
-        for (uint16_t c = 0; c < chunks; c++) {
-            uint16_t chunk_len = (to_read > COPLAY_CHUNK_SIZE) ? COPLAY_CHUNK_SIZE : to_read;
-
-            uint8_t chunk_resp[COPLAY_HDR_SIZE + 2];
-            build_header(chunk_resp, COPLAY_PKT_INPUT_DATA, 0, 2);
-            *(uint16_t *)(chunk_resp + COPLAY_HDR_SIZE) = client_pending_input;
-            client_pending_input = 0;
-
-            if (!spi_transact(chunk_resp, COPLAY_HDR_SIZE + 2, p, chunk_len, COPLAY_TIMEOUT_MS)) {
-                return false;
-            }
-            p += chunk_len;
-            to_read -= chunk_len;
-        }
-    }
-
-    return true;
+    spi_slave_transaction_t t = {
+        .length = COPLAY_HEADER_BYTES * 8,
+        .tx_buffer = tx,
+        .rx_buffer = resp,
+    };
+    return spi_slave_transmit(spi_host, &t, pdMS_TO_TICKS(COPLAY_TIMEOUT_MS)) == ESP_OK;
 }
 
 // ===========================================================================
-// Host Implementation
+// Host implementation
 // ===========================================================================
 
 void rg_coplay_host_init(void)
 {
-    if (coplay_initialized) return;
+    if (coplay_initialized)
+        return;
 
-    is_client = false;
-
-    printf("\n*** coplay: Host SPI init start (host=%d) ***\n", spi_host);
-    gpio_reset_pin(RG_NET_MOSI);
-    gpio_reset_pin(RG_NET_MISO);
-    gpio_reset_pin(RG_NET_SCK);
-    gpio_reset_pin(RG_NET_CS);
-    RG_LOGI("coplay: Host SPI init: host=%d MOSI=%d MISO=%d SCK=%d CS=%d HS=%d",
-            spi_host, RG_NET_MOSI, RG_NET_MISO, RG_NET_SCK, RG_NET_CS, RG_NET_HS);
+    usb_pins_release();
+    host_frame_buf = rg_alloc(COPLAY_FRAME_SIZE, MEM_SLOW);
 
     spi_bus_config_t bus_cfg = {
         .mosi_io_num = RG_NET_MOSI,
@@ -439,21 +197,20 @@ void rg_coplay_host_init(void)
         .sclk_io_num = RG_NET_SCK,
         .quadwp_io_num = -1,
         .quadhd_io_num = -1,
-        .max_transfer_sz = COPLAY_CHUNK_SIZE * 2,  // 8184 bytes - large enough for DMA efficiency
+        .max_transfer_sz = COPLAY_CHUNK_SIZE * 2,
     };
 
     spi_device_interface_config_t dev_cfg = {
-        .clock_speed_hz = 40 * 1000 * 1000,  // 40 MHz
+        .clock_speed_hz = COPLAY_SPI_SPEED_HZ,
         .mode = 0,
         .spics_io_num = RG_NET_CS,
         .queue_size = 3,
-        .flags = 0, // Full-duplex
+        .flags = 0,
     };
 
     ESP_ERROR_CHECK(spi_bus_initialize(spi_host, &bus_cfg, SPI_DMA_CH_AUTO));
     ESP_ERROR_CHECK(spi_bus_add_device(spi_host, &dev_cfg, &spi_host_handle));
 
-    // Handshake GPIO (output)
     gpio_config_t io_conf = {
         .pin_bit_mask = (1ULL << RG_NET_HS),
         .mode = GPIO_MODE_OUTPUT,
@@ -462,135 +219,156 @@ void rg_coplay_host_init(void)
     gpio_config(&io_conf);
     gpio_set_level(RG_NET_HS, HS_IDLE);
 
+    frame_seq = 0;
     coplay_initialized = true;
     coplay_connected = false;
 
-    RG_LOGI("coplay: Host SPI initialized (MOSI=%d MISO=%d SCK=%d CS=%d HS=%d)",
+    RG_LOGI("coplay: host ready (MOSI=%d MISO=%d SCK=%d CS=%d HS=%d)",
             RG_NET_MOSI, RG_NET_MISO, RG_NET_SCK, RG_NET_CS, RG_NET_HS);
 }
 
 bool rg_coplay_wait_for_client(int timeout_ms)
 {
-    if (!coplay_initialized) {
-        RG_LOGE("coplay: Host not initialized");
+    if (!coplay_initialized)
         return false;
-    }
 
-    uint8_t rx_resp[4];
-    int retries = (timeout_ms < 0) ? COPLAY_HANDSHAKE_RETRIES
-                                   : (timeout_ms / 100);
+    int64_t deadline = (timeout_ms > 0)
+        ? rg_system_timer() + (int64_t)timeout_ms * 1000
+        : 0;
 
-    RG_LOGI("coplay: Waiting for client...");
-
-    for (int i = 0; i < retries; i++) {
-        // Assert handshake signal
+    do {
         gpio_set_level(RG_NET_HS, HS_ACTIVE);
-        rg_task_delay(1);
+        rg_task_delay(20);
 
-        // Send handshake packet
-        memset(rx_resp, 0, sizeof(rx_resp));
-        bool ok = host_send_packet(COPLAY_PKT_HANDSHAKE, 0, NULL, 0, rx_resp, 1);
-
-        rg_task_delay(50);
+        uint8_t resp[COPLAY_HEADER_BYTES];
+        bool ok = host_handshake(resp);
         gpio_set_level(RG_NET_HS, HS_IDLE);
 
-        if (ok && rx_resp[0] == COPLAY_PKT_HANDSHAKE_ACK) {
+        if (ok && resp[0] == COPLAY_PKT_HANDSHAKE_ACK) {
             coplay_connected = true;
-            RG_LOGI("coplay: Client connected!");
+            RG_LOGI("coplay: client connected");
             return true;
         }
 
-        if (timeout_ms > 0 && i * 100 >= timeout_ms) {
-            break;
-        }
+        rg_task_delay(50);
+    } while (timeout_ms < 0 || rg_system_timer() < deadline);
 
-        rg_task_delay(90);
-    }
-
-    RG_LOGW("coplay: No client detected after %d ms", timeout_ms >= 0 ? timeout_ms : retries * 100);
     return false;
 }
 
-void rg_coplay_send_frame(uint16_t *frame_buffer, int width, int height, coplay_gamepad_t *client_input)
+static void send_frame_payload(const uint8_t *payload, uint32_t payload_size)
 {
-    if (!coplay_initialized || !coplay_connected) {
-        if (client_input) *client_input = 0;
-        return;
-    }
+    uint32_t sent = 0;
 
-    uint32_t frame_size = width * height * 2;
-
-    gpio_set_level(RG_NET_HS, HS_ACTIVE);
-
-    // Send frame header (width, height) as first 4 bytes
-    uint8_t hdr[4] = {
-        width & 0xFF, (width >> 8) & 0xFF,
-        height & 0xFF, (height >> 8) & 0xFF
-    };
-    spi_transaction_t hdr_t = {
-        .length = 4 * 8,
-        .tx_buffer = hdr,
-        .rx_buffer = NULL,
-        .flags = 0,
-    };
-    if (spi_device_transmit(spi_host_handle, &hdr_t) != ESP_OK) {
-        RG_LOGE("coplay: Failed to send frame header");
-        coplay_connected = false;
-        gpio_set_level(RG_NET_HS, HS_IDLE);
-        if (client_input) *client_input = 0;
-        return;
-    }
-
-    // Send frame in chunks
-    uint32_t remaining = frame_size;
-    uint8_t *data = (uint8_t *)frame_buffer;
-    uint8_t seq = 0;
-
-    while (remaining > 0) {
-        uint16_t chunk_len = (remaining > COPLAY_CHUNK_SIZE) ? COPLAY_CHUNK_SIZE : remaining;
-        uint8_t rx_buf[8] = {0};
+    while (sent < payload_size) {
+        uint32_t chunk_len = payload_size - sent;
+        if (chunk_len > COPLAY_CHUNK_SIZE)
+            chunk_len = COPLAY_CHUNK_SIZE;
 
         spi_transaction_t t = {
             .length = chunk_len * 8,
-            .tx_buffer = data,
-            .rx_buffer = rx_buf,
-            .flags = 0,
+            .tx_buffer = payload + sent,
+            .rx_buffer = NULL,
         };
 
-        esp_err_t ret = spi_device_transmit(spi_host_handle, &t);
-
-        if (ret != ESP_OK) {
-            RG_LOGE("coplay: SPI transmit failed on chunk seq=%d", seq);
+        if (spi_device_transmit(spi_host_handle, &t) != ESP_OK) {
+            RG_LOGE("coplay: chunk send failed");
             coplay_connected = false;
             gpio_set_level(RG_NET_HS, HS_IDLE);
-            if (client_input) *client_input = 0;
             return;
         }
 
-        // Check if client sent input (first 2 bytes of rx buffer)
-        if (seq == 0 && client_input) {
-            uint16_t possible_input = *(uint16_t *)rx_buf;
-            if (possible_input != 0 && possible_input != 0xFFFF) {
-                *client_input = possible_input;
-            }
-        }
-
-        data += chunk_len;
-        remaining -= chunk_len;
-        seq++;
+        sent += chunk_len;
     }
+}
+
+void rg_coplay_send_surface(const rg_surface_t *surface, coplay_gamepad_t *client_input)
+{
+    if (client_input)
+        *client_input = 0;
+
+    if (!coplay_initialized || !coplay_connected || !surface || !surface->data)
+        return;
+
+    int w = surface->width;
+    int h = surface->height;
+    int format = surface->format;
+    int bpp = (format & RG_PIXEL_PALETTE) ? 1 : 2;
+
+    if (w <= 0 || h <= 0 || w > COPLAY_FRAME_WIDTH || h > COPLAY_FRAME_HEIGHT ||
+        (format & RG_PIXEL_FORMAT) == RG_PIXEL_888)
+        return;
+
+    uint32_t payload_size = (uint32_t)w * h * bpp;
+    if (payload_size > COPLAY_FRAME_SIZE)
+        return;
+
+    uint8_t hdr[COPLAY_FRAME_HDR_TOTAL] = {0};
+    hdr[0] = COPLAY_MAGIC0;
+    hdr[1] = COPLAY_MAGIC1;
+    hdr[2] = (uint8_t)(w & 0xFF);
+    hdr[3] = (uint8_t)((w >> 8) & 0xFF);
+    hdr[4] = (uint8_t)(h & 0xFF);
+    hdr[5] = (uint8_t)((h >> 8) & 0xFF);
+    hdr[6] = (uint8_t)format;
+    hdr[7] = frame_seq++;
+
+    if ((format & RG_PIXEL_PALETTE) && surface->palette)
+        memcpy(hdr + COPLAY_FRAME_HDR_BYTES, surface->palette, COPLAY_PALETTE_BYTES);
+
+    const uint8_t *src = (const uint8_t *)surface->data + surface->offset;
+    const uint8_t *payload = src;
+
+    if (surface->stride != w * bpp || surface->offset != 0) {
+        uint8_t *dst = host_frame_buf;
+        for (int y = 0; y < h; y++)
+            memcpy(dst + (size_t)y * w * bpp, src + (size_t)y * surface->stride, w * bpp);
+        payload = host_frame_buf;
+    }
+
+    gpio_set_level(RG_NET_HS, HS_ACTIVE);
+
+    uint8_t rx[COPLAY_FRAME_HDR_TOTAL] = {0};
+    spi_transaction_t ht = {
+        .length = COPLAY_FRAME_HDR_TOTAL * 8,
+        .tx_buffer = hdr,
+        .rx_buffer = rx,
+    };
+
+    if (spi_device_transmit(spi_host_handle, &ht) != ESP_OK) {
+        RG_LOGE("coplay: frame header send failed");
+        coplay_connected = false;
+        gpio_set_level(RG_NET_HS, HS_IDLE);
+        return;
+    }
+
+    if (client_input)
+        *client_input = (coplay_gamepad_t)(rx[0] | ((uint16_t)rx[1] << 8));
+
+    // Let the client queue its first chunk transactions before we stream them.
+    // The display task can preempt the client for a moment right after the
+    // header, so leave a little more headroom than the bare minimum.
+    rg_task_delay(2);
+
+    send_frame_payload(payload, payload_size);
 
     gpio_set_level(RG_NET_HS, HS_IDLE);
+}
 
-    // Poll for client input after frame is sent
-    if (client_input) {
-        uint8_t input_resp[4] = {0};
-        if (host_send_packet(COPLAY_PKT_INPUT_DATA, 0, NULL, 0, input_resp, 3)) {
-            if (input_resp[0] == COPLAY_PKT_INPUT_DATA) {
-                *client_input = (uint16_t)(input_resp[1] | ((uint16_t)input_resp[2] << 8));
-            }
-        }
-    }
+void rg_coplay_send_frame(uint16_t *frame_buffer, int width, int height,
+                          coplay_gamepad_t *client_input)
+{
+    rg_surface_t surface = {
+        .width = width,
+        .height = height,
+        .stride = width * 2,
+        .offset = 0,
+        .format = RG_PIXEL_565_LE,
+        .palette = NULL,
+        .data = frame_buffer,
+    };
+
+    rg_coplay_send_surface(&surface, client_input);
 }
 
 bool rg_coplay_is_client_connected(void)
@@ -600,7 +378,8 @@ bool rg_coplay_is_client_connected(void)
 
 void rg_coplay_host_deinit(void)
 {
-    if (!coplay_initialized) return;
+    if (!coplay_initialized)
+        return;
 
     coplay_connected = false;
     coplay_initialized = false;
@@ -611,26 +390,53 @@ void rg_coplay_host_deinit(void)
     }
     spi_bus_free(spi_host);
 
-    gpio_set_level(RG_NET_HS, HS_IDLE);
+    if (host_frame_buf) {
+        free(host_frame_buf);
+        host_frame_buf = NULL;
+    }
 
-    RG_LOGI("coplay: Host deinitialized");
+    gpio_set_level(RG_NET_HS, HS_IDLE);
+    usb_pins_restore();
+
+    RG_LOGI("coplay: host stopped");
 }
 
 // ===========================================================================
-// Client Implementation
+// Client implementation
 // ===========================================================================
+
+static void client_buffers_free(void)
+{
+    if (client_tx_buf) {
+        free(client_tx_buf);
+        client_tx_buf = NULL;
+    }
+    for (int i = 0; i < COPLAY_QUEUE_DEPTH; i++) {
+        if (client_rx_buf[i]) {
+            free(client_rx_buf[i]);
+            client_rx_buf[i] = NULL;
+        }
+    }
+}
 
 void rg_coplay_client_init(void)
 {
-    if (coplay_initialized) return;
-    gpio_reset_pin(RG_NET_MOSI);
-    gpio_reset_pin(RG_NET_MISO);
-    gpio_reset_pin(RG_NET_SCK);
-    gpio_reset_pin(RG_NET_CS);
+    if (coplay_initialized)
+        return;
 
-    is_client = true;
-    // No large DMA pre-allocation — frame buffers provided by caller,
-    // SPI DMA is handled internally by the driver.
+    usb_pins_release();
+
+    client_tx_buf = heap_caps_calloc(1, COPLAY_CHUNK_SIZE,
+                                     MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    for (int i = 0; i < COPLAY_QUEUE_DEPTH; i++)
+        client_rx_buf[i] = heap_caps_calloc(1, COPLAY_CHUNK_SIZE,
+                                            MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+
+    if (!client_tx_buf || !client_rx_buf[0] || !client_rx_buf[1] || !client_rx_buf[2]) {
+        RG_LOGE("coplay: out of DMA memory");
+        client_buffers_free();
+        return;
+    }
 
     spi_bus_config_t bus_cfg = {
         .mosi_io_num = RG_NET_MOSI,
@@ -638,18 +444,19 @@ void rg_coplay_client_init(void)
         .sclk_io_num = RG_NET_SCK,
         .quadwp_io_num = -1,
         .quadhd_io_num = -1,
+        .max_transfer_sz = COPLAY_CHUNK_SIZE,
     };
 
     spi_slave_interface_config_t slave_cfg = {
         .spics_io_num = RG_NET_CS,
-        .queue_size = 3,
+        .queue_size = COPLAY_QUEUE_DEPTH,
         .mode = 0,
         .flags = 0,
     };
 
-    ESP_ERROR_CHECK(spi_slave_initialize(spi_host, &bus_cfg, &slave_cfg, SPI_DMA_CH_AUTO));
+    ESP_ERROR_CHECK(spi_slave_initialize(spi_host, &bus_cfg, &slave_cfg,
+                                         SPI_DMA_CH_AUTO));
 
-    // Handshake GPIO (input, no pull — host drives it high/low)
     gpio_config_t io_conf = {
         .pin_bit_mask = (1ULL << RG_NET_HS),
         .mode = GPIO_MODE_INPUT,
@@ -659,335 +466,341 @@ void rg_coplay_client_init(void)
     gpio_config(&io_conf);
 
     client_pending_input = 0;
-    client_input_dirty = false;
     coplay_initialized = true;
     coplay_connected = false;
 
-    RG_LOGI("coplay: Client SPI initialized");
+    RG_LOGI("coplay: client ready (MOSI=%d MISO=%d SCK=%d CS=%d HS=%d)",
+            RG_NET_MOSI, RG_NET_MISO, RG_NET_SCK, RG_NET_CS, RG_NET_HS);
 }
 
 bool rg_coplay_wait_for_host(int timeout_ms)
 {
-    if (!coplay_initialized) {
-        RG_LOGE("coplay: Client not initialized");
+    if (!coplay_initialized)
         return false;
-    }
 
-    RG_LOGI("coplay: Waiting for host...");
-
-    int64_t deadline = (timeout_ms > 0) ? (rg_system_timer() + (int64_t)timeout_ms * 1000)
-                                         : 0;
-    int attempt = 0;
+    int64_t deadline = (timeout_ms > 0)
+        ? rg_system_timer() + (int64_t)timeout_ms * 1000
+        : 0;
 
     while (timeout_ms < 0 || rg_system_timer() < deadline) {
-        // Check if host asserted handshake signal
         if (gpio_get_level(RG_NET_HS) == HS_ACTIVE) {
-            attempt+=1;
-            rg_gui_draw_message("CoPlay Client\n\nhandshaking with host...");
-            // Try to receive handshake
-            uint8_t type, seq;
-            uint16_t len;
-            if (client_recv_packet(&type, &seq, NULL, &len)) {
-                if (type == COPLAY_PKT_HANDSHAKE) {
-                    coplay_connected = true;
-                    RG_LOGI("coplay: Host detected!");
-                    return true;
-                }
-            }else{
-                rg_gui_draw_message("CoPlay Client\n\nrecv packet failed...");
+            uint8_t resp[COPLAY_HEADER_BYTES];
+            if (client_handshake(resp) && resp[0] == COPLAY_PKT_HANDSHAKE) {
+                coplay_connected = true;
+                RG_LOGI("coplay: host connected");
+                return true;
             }
         }
-        rg_task_delay(50);
-    }
-    if (attempt>0){
-        rg_gui_draw_message("CoPlay Client\n\nWaiting for host...\n(Press B to cancel)");
+        rg_task_delay(5);
     }
 
-    RG_LOGE("coplay: Host not found after timeout");
     return false;
 }
 
-bool rg_coplay_recv_frame(uint16_t *frame_buffer, int max_size, int *width, int *height)
+bool rg_coplay_recv_frame(uint16_t *frame_buffer, int max_size,
+                          int *width, int *height)
 {
-    if (!coplay_initialized || !coplay_connected || !frame_buffer || !width || !height) {
+    if (!coplay_initialized || !coplay_connected || !frame_buffer ||
+        !width || !height)
         return false;
-    }
 
-    // Wait for HS signal from host (start of frame)
-    int wait_count = 0;
-    while (gpio_get_level(RG_NET_HS) != HS_ACTIVE) {
-        rg_task_delay(1);
-        wait_count++;
-        if (wait_count > 500) { // ~500ms timeout
-            RG_LOGE("coplay: Frame receive timeout");
-            coplay_connected = false;
-            return false;
-        }
-    }
+    uint8_t hdr[COPLAY_FRAME_HDR_TOTAL] = {0};
+    uint8_t tx[COPLAY_FRAME_HDR_TOTAL] = {0};
+    tx[0] = (uint8_t)(client_pending_input & 0xFF);
+    tx[1] = (uint8_t)((client_pending_input >> 8) & 0xFF);
 
-    // Read frame header (4 bytes: width, height)
-    uint8_t hdr_buf[4] = {0};
-    uint8_t resp_hdr[4] = {0};
-    if (!spi_transact(resp_hdr, 4, hdr_buf, 4, COPLAY_TIMEOUT_MS)) {
-        RG_LOGE("coplay: Failed to receive frame header");
-        coplay_connected = false;
-        return false;
-    }
-    *width = hdr_buf[0] | ((int)hdr_buf[1] << 8);
-    *height = hdr_buf[2] | ((int)hdr_buf[3] << 8);
+    // Wait for a valid frame header. If we were armed while the host was still
+    // sending a chunk we may capture chunk bytes; try again until the next
+    // header arrives.
+    bool got_header = false;
+    int64_t deadline = rg_system_timer() + (int64_t)2000 * 1000;
 
-    if (*width <= 0 || *width > 640 || *height <= 0 || *height > 480) {
-        RG_LOGE("coplay: Invalid frame dimensions %dx%d", *width, *height);
-        coplay_connected = false;
-        return false;
-    }
+    while (rg_system_timer() < deadline) {
+        spi_slave_transaction_t t = {
+            .length = COPLAY_FRAME_HDR_TOTAL * 8,
+            .tx_buffer = tx,
+            .rx_buffer = hdr,
+        };
 
-    uint32_t frame_size = (*width) * (*height) * 2;
-    if ((int)frame_size > max_size) {
-        RG_LOGE("coplay: Frame buffer too small (%d < %ld)", max_size, frame_size);
-        return false;
-    }
-
-    // Receive frame chunks
-    uint32_t received = 0;
-    uint8_t *buf = (uint8_t *)frame_buffer;
-
-    while (received < frame_size) {
-        uint16_t chunk_len = COPLAY_CHUNK_SIZE;
-        if (frame_size - received < chunk_len) {
-            chunk_len = frame_size - received;
-        }
-
-        uint8_t resp_buf[COPLAY_CHUNK_SIZE + 4];
-        memset(resp_buf, 0, sizeof(resp_buf));
-        *(uint16_t *)resp_buf = client_pending_input;
-        client_pending_input = 0;
-
-        memset(buf, 0, chunk_len);
-
-        if (!spi_transact(resp_buf, sizeof(resp_buf), buf, chunk_len, COPLAY_TIMEOUT_MS)) {
-            RG_LOGE("coplay: SPI receive failed at offset %ld", received);
+        if (spi_slave_transmit(spi_host, &t, pdMS_TO_TICKS(COPLAY_TIMEOUT_MS)) != ESP_OK) {
+            RG_LOGE("coplay: header timeout");
             coplay_connected = false;
             return false;
         }
 
-        buf += chunk_len;
-        received += chunk_len;
-    }
-
-    // Wait for poll from host
-    uint8_t type, seq;
-    uint16_t len;
-    if (client_recv_packet(&type, &seq, NULL, &len)) {
-        if (type == COPLAY_PKT_INPUT_DATA || type == COPLAY_PKT_FRAME_DONE) {
-            // OK, frame complete
+        if (hdr[0] == COPLAY_MAGIC0 && hdr[1] == COPLAY_MAGIC1) {
+            got_header = true;
+            break;
         }
     }
 
+    if (!got_header) {
+        RG_LOGE("coplay: no valid frame header");
+        coplay_connected = false;
+        return false;
+    }
+
+    int w = hdr[2] | ((int)hdr[3] << 8);
+    int h = hdr[4] | ((int)hdr[5] << 8);
+    int format = hdr[6];
+
+    if (w <= 0 || h <= 0 || w > 640 || h > 480) {
+        RG_LOGE("coplay: bad frame size %dx%d", w, h);
+        return false;
+    }
+
+    int bpp;
+    if (format == RG_PIXEL_565_BE || format == RG_PIXEL_565_LE)
+        bpp = 2;
+    else if (format == RG_PIXEL_PAL565_BE || format == RG_PIXEL_PAL565_LE)
+        bpp = 1;
+    else {
+        RG_LOGE("coplay: unsupported pixel format 0x%02x", format);
+        return false;
+    }
+
+    uint32_t output_size = (uint32_t)w * h * 2;
+    if ((int)output_size > max_size) {
+        RG_LOGE("coplay: frame too big (%ld > %d)", (long)output_size, max_size);
+        return false;
+    }
+
+    uint32_t payload_size = (uint32_t)w * h * bpp;
+
+    if (bpp == 1) {
+        uint16_t palette[256];
+        memcpy(palette, hdr + COPLAY_FRAME_HDR_BYTES, sizeof(palette));
+        for (int i = 0; i < 256; i++)
+            client_palette[i] = (format == RG_PIXEL_PAL565_BE) ? swap16(palette[i]) : palette[i];
+    }
+
+    // The input sent in the header is one frame old; send the current one in
+    // the chunk transactions (ignored by the host, but harmless).
+    client_tx_buf[0] = tx[0];
+    client_tx_buf[1] = tx[1];
+
+    uint32_t nchunks = (payload_size + COPLAY_CHUNK_SIZE - 1) / COPLAY_CHUNK_SIZE;
+    uint32_t queued = 0;
+
+    for (uint32_t i = 0; i < nchunks; i++) {
+        while (queued < nchunks && queued < i + COPLAY_QUEUE_DEPTH) {
+            uint32_t slot = queued % COPLAY_QUEUE_DEPTH;
+            uint32_t off = queued * COPLAY_CHUNK_SIZE;
+            uint32_t len = payload_size - off;
+            if (len > COPLAY_CHUNK_SIZE)
+                len = COPLAY_CHUNK_SIZE;
+
+            memset(&client_trans[slot], 0, sizeof(client_trans[slot]));
+            client_trans[slot].length = len * 8;
+            client_trans[slot].tx_buffer = client_tx_buf;
+            client_trans[slot].rx_buffer = client_rx_buf[slot];
+
+            if (spi_slave_queue_trans(spi_host, &client_trans[slot],
+                                      pdMS_TO_TICKS(COPLAY_TIMEOUT_MS)) != ESP_OK) {
+                RG_LOGE("coplay: queue failed at chunk %ld", (long)queued);
+                coplay_connected = false;
+                return false;
+            }
+            queued++;
+        }
+
+        spi_slave_transaction_t *done = NULL;
+        if (spi_slave_get_trans_result(spi_host, &done,
+                                       pdMS_TO_TICKS(COPLAY_TIMEOUT_MS)) != ESP_OK) {
+            RG_LOGE("coplay: chunk timeout at %ld", (long)i);
+            coplay_connected = false;
+            return false;
+        }
+
+        uint32_t slot = i % COPLAY_QUEUE_DEPTH;
+        uint32_t off = i * COPLAY_CHUNK_SIZE;
+        uint32_t len = payload_size - off;
+        if (len > COPLAY_CHUNK_SIZE)
+            len = COPLAY_CHUNK_SIZE;
+
+        if (bpp == 1) {
+            const uint8_t *src = client_rx_buf[slot];
+            uint16_t *dst = frame_buffer + off;
+            for (uint32_t j = 0; j < len; j++)
+                dst[j] = client_palette[src[j]];
+        } else if (format == RG_PIXEL_565_BE) {
+            const uint16_t *src = (const uint16_t *)client_rx_buf[slot];
+            uint16_t *dst = frame_buffer + off / 2;
+            for (uint32_t j = 0; j < len / 2; j++)
+                dst[j] = swap16(src[j]);
+        } else {
+            memcpy(frame_buffer + off / 2, client_rx_buf[slot], len);
+        }
+    }
+
+    *width = w;
+    *height = h;
     return true;
 }
 
 void rg_coplay_send_input(coplay_gamepad_t gamepad)
 {
     client_pending_input = gamepad;
-    client_input_dirty = true;
 }
 
 void rg_coplay_client_deinit(void)
 {
-    if (!coplay_initialized) return;
+    if (!coplay_initialized)
+        return;
 
     coplay_connected = false;
     coplay_initialized = false;
 
     spi_slave_free(spi_host);
+    client_buffers_free();
+    usb_pins_restore();
 
-    RG_LOGI("coplay: Client deinitialized");
+    RG_LOGI("coplay: client stopped");
 }
 
 // ===========================================================================
-// Client main loop (standalone)
+// Client main loop (called from the launcher)
 // ===========================================================================
-
-/**
- * rg_coplay_client_run - Main loop for the CoPlay client.
- *
- * Initializes SPI slave, waits for host, then enters a loop:
- *   receive frame → display → read input → send input
- *
- * Call this from the launcher or a dedicated app.
- * Returns when the user presses B or connection is lost.
- */
 void rg_coplay_client_run(void)
 {
-    RG_LOGI("coplay: Starting CoPlay client mode");
+    RG_LOGI("coplay: starting client");
 
-    // Reset all pins to a clean input state first
-    selected_pin_idx = 0;
-    for (int i = 0; i < DEBUG_PIN_COUNT; i++) {
-        pin_modes[i] = PIN_MODE_INPUT;
-        gpio_reset_pin(debug_pins[i].num);
-        gpio_set_direction(debug_pins[i].num, GPIO_MODE_INPUT);
-        gpio_set_pull_mode(debug_pins[i].num, GPIO_FLOATING);
+    rg_display_clear(C_BLACK);
+    rg_gui_draw_message("CoPlay Client\n\nInitializing...");
+
+    rg_coplay_client_init();
+    if (!coplay_initialized) {
+        rg_gui_draw_message("CoPlay Client\n\nSPI init failed!");
+        rg_task_delay(2000);
+        return;
     }
-    usb_pins_release();
-    coplay_initialized = false;
-    is_client = true;
 
-    draw_pin_status(true, "Pin Debug - CLIENT side");
+    // Double buffering: the display task may still be reading the previous
+    // frame while the next one is received. Alternating surfaces prevents the
+    // slave DMA from overwriting pixels that are being scanned out.
+    rg_surface_t *surfaces[2] = {
+        rg_surface_create(COPLAY_FRAME_WIDTH, COPLAY_FRAME_HEIGHT, RG_PIXEL_565_LE, MEM_SLOW),
+        rg_surface_create(COPLAY_FRAME_WIDTH, COPLAY_FRAME_HEIGHT, RG_PIXEL_565_LE, MEM_SLOW),
+    };
+    if (!surfaces[0] || !surfaces[1]) {
+        rg_gui_draw_message("CoPlay Client\n\nOut of memory!");
+        if (surfaces[0]) rg_surface_free(surfaces[0]);
+        if (surfaces[1]) rg_surface_free(surfaces[1]);
+        rg_coplay_client_deinit();
+        rg_task_delay(2000);
+        return;
+    }
 
-    // Pure pin debug loop — no SPI init, no handshake, no connection
-    while (true) {
-        uint32_t joystick = rg_input_read_gamepad();
+    rg_display_set_geometry(COPLAY_FRAME_WIDTH, COPLAY_FRAME_HEIGHT,
+                            &(rg_margins_t){0, 0, 0, 0});
 
-        if (joystick & RG_KEY_UP) {
-            selected_pin_idx = (selected_pin_idx - 1 + DEBUG_PIN_COUNT) % DEBUG_PIN_COUNT;
-            draw_pin_status(true, "Pin Debug - CLIENT side");
-            rg_task_delay(150);
-            continue;
+    rg_gui_draw_message("CoPlay Client\n\nWaiting for host...\n(Press B to cancel)");
+
+    int64_t deadline = rg_system_timer() + (int64_t)30000 * 1000;
+    bool host_found = false;
+
+    while (rg_system_timer() < deadline) {
+        if (rg_coplay_wait_for_host(100)) {
+            host_found = true;
+            break;
         }
-        if (joystick & RG_KEY_DOWN) {
-            selected_pin_idx = (selected_pin_idx + 1) % DEBUG_PIN_COUNT;
-            draw_pin_status(true, "Pin Debug - CLIENT side");
-            rg_task_delay(150);
-            continue;
-        }
-        if (joystick & RG_KEY_A) {
-            pin_modes[selected_pin_idx] = PIN_MODE_OUT_HIGH;
-            apply_pin_mode(selected_pin_idx);
-            draw_pin_status(true, "Pin Debug - CLIENT side");
-            rg_task_delay(100);
-            continue;
-        }
-        if (joystick & RG_KEY_B) {
-            pin_modes[selected_pin_idx] = PIN_MODE_OUT_LOW;
-            apply_pin_mode(selected_pin_idx);
-            draw_pin_status(true, "Pin Debug - CLIENT side");
-            rg_task_delay(100);
-            continue;
-        }
-        if (joystick & RG_KEY_SELECT) {
-            pin_modes[selected_pin_idx] = PIN_MODE_INPUT;
-            apply_pin_mode(selected_pin_idx);
-            draw_pin_status(true, "Pin Debug - CLIENT side");
-            rg_task_delay(100);
-            continue;
-        }
-        if (joystick & RG_KEY_START) {
-            // Reset all pins to input (high-Z)
-            for (int i = 0; i < DEBUG_PIN_COUNT; i++) {
-                pin_modes[i] = PIN_MODE_INPUT;
-                apply_pin_mode(i);
-            }
-            draw_pin_status(true, "Pin Debug - All pins reset to INPUT");
-            rg_task_delay(200);
-            continue;
-        }
-        if (joystick & RG_KEY_MENU) {
+        if (rg_input_read_gamepad() & RG_KEY_B)
+            break;
+    }
+
+    if (!host_found) {
+        rg_gui_draw_message("CoPlay Client\n\nConnection cancelled!");
+        rg_task_delay(1500);
+        rg_surface_free(surfaces[0]);
+        rg_surface_free(surfaces[1]);
+        rg_coplay_client_deinit();
+        return;
+    }
+
+    rg_display_clear(C_BLACK);
+    rg_gui_draw_message("CoPlay Client\n\nConnected!");
+    rg_task_delay(500);
+
+    int rx_index = 0;
+    while (coplay_connected) {
+        int rx_w = 0, rx_h = 0;
+        rg_surface_t *surface = surfaces[rx_index];
+
+        if (!rg_coplay_recv_frame((uint16_t *)surface->data, COPLAY_FRAME_SIZE,
+                                  &rx_w, &rx_h)) {
             break;
         }
 
-        // Redraw periodically for live level updates
-        static int redraw_counter = 0;
-        if (++redraw_counter >= 8) { // ~400ms
-            draw_pin_status(true, "Pin Debug - CLIENT side");
-            redraw_counter = 0;
+        if (rx_w != surface->width || rx_h != surface->height) {
+            // Keep the display geometry at the native screen size. The display
+            // task then centers/scales the received surface exactly like the
+            // host does, instead of pinning a smaller screen to the top-left.
+            surface->width = rx_w;
+            surface->height = rx_h;
+            surface->stride = rx_w * 2;
         }
-        rg_task_delay(50);
+
+        rg_display_submit(surface, 0);
+        rx_index ^= 1;
+
+        coplay_gamepad_t gamepad = (coplay_gamepad_t)rg_input_read_gamepad();
+        rg_coplay_send_input(gamepad);
+
+        if ((gamepad & RG_KEY_B) && (gamepad & RG_KEY_START)) {
+            RG_LOGI("coplay: client exit requested");
+            break;
+        }
     }
 
-    // Cleanup: release all pins
-    for (int i = 0; i < DEBUG_PIN_COUNT; i++) {
-        gpio_reset_pin(debug_pins[i].num);
-    }
+    rg_gui_draw_message("CoPlay Client\n\nDisconnected.");
+    rg_task_delay(1000);
+
+    rg_surface_free(surfaces[0]);
+    rg_surface_free(surfaces[1]);
+    rg_coplay_client_deinit();
 }
 
 // ===========================================================================
-// Host session wrapper (called from emulator game menu)
+// Host session wrapper (called from the emulator game menu)
 // ===========================================================================
-
 void rg_coplay_host_start(void)
 {
-    RG_LOGI("coplay: Starting host pin debug mode");
+    RG_LOGI("coplay: starting host");
 
-    // Reset all pins to a clean input state first
-    selected_pin_idx = 0;
-    for (int i = 0; i < DEBUG_PIN_COUNT; i++) {
-        pin_modes[i] = PIN_MODE_INPUT;
-        gpio_reset_pin(debug_pins[i].num);
-        gpio_set_direction(debug_pins[i].num, GPIO_MODE_INPUT);
-        gpio_set_pull_mode(debug_pins[i].num, GPIO_FLOATING);
+    rg_display_clear(C_BLACK);
+    rg_gui_draw_message("CoPlay Host\n\nInitializing...");
+
+    rg_coplay_host_init();
+    if (!coplay_initialized) {
+        rg_gui_draw_message("CoPlay Host\n\nSPI init failed!");
+        rg_task_delay(1500);
+        return;
     }
-    usb_pins_release();
-    coplay_initialized = false;
-    is_client = false;
 
-    draw_pin_status(false, "Pin Debug - HOST side");
+    rg_gui_draw_message("CoPlay Host\n\nWaiting for client...\n(Press B to cancel)");
 
-    // Pure pin debug loop — no SPI init, no handshake, no connection
-    while (true) {
-        uint32_t joystick = rg_input_read_gamepad();
+    int64_t deadline = rg_system_timer() + (int64_t)60000 * 1000;
+    bool connected = false;
 
-        if (joystick & RG_KEY_UP) {
-            selected_pin_idx = (selected_pin_idx - 1 + DEBUG_PIN_COUNT) % DEBUG_PIN_COUNT;
-            draw_pin_status(false, "Pin Debug - HOST side");
-            rg_task_delay(150);
-            continue;
-        }
-        if (joystick & RG_KEY_DOWN) {
-            selected_pin_idx = (selected_pin_idx + 1) % DEBUG_PIN_COUNT;
-            draw_pin_status(false, "Pin Debug - HOST side");
-            rg_task_delay(150);
-            continue;
-        }
-        if (joystick & RG_KEY_A) {
-            pin_modes[selected_pin_idx] = PIN_MODE_OUT_HIGH;
-            apply_pin_mode(selected_pin_idx);
-            draw_pin_status(false, "Pin Debug - HOST side");
-            rg_task_delay(100);
-            continue;
-        }
-        if (joystick & RG_KEY_B) {
-            pin_modes[selected_pin_idx] = PIN_MODE_OUT_LOW;
-            apply_pin_mode(selected_pin_idx);
-            draw_pin_status(false, "Pin Debug - HOST side");
-            rg_task_delay(100);
-            continue;
-        }
-        if (joystick & RG_KEY_SELECT) {
-            pin_modes[selected_pin_idx] = PIN_MODE_INPUT;
-            apply_pin_mode(selected_pin_idx);
-            draw_pin_status(false, "Pin Debug - HOST side");
-            rg_task_delay(100);
-            continue;
-        }
-        if (joystick & RG_KEY_START) {
-            // Reset all pins to input (high-Z)
-            for (int i = 0; i < DEBUG_PIN_COUNT; i++) {
-                pin_modes[i] = PIN_MODE_INPUT;
-                apply_pin_mode(i);
-            }
-            draw_pin_status(false, "Pin Debug - All pins reset to INPUT");
-            rg_task_delay(200);
-            continue;
-        }
-        if (joystick & RG_KEY_MENU) {
+    while (rg_system_timer() < deadline) {
+        if (rg_coplay_wait_for_client(200)) {
+            connected = true;
             break;
         }
-
-        // Redraw periodically for live level updates
-        static int redraw_counter = 0;
-        if (++redraw_counter >= 8) { // ~400ms
-            draw_pin_status(false, "Pin Debug - HOST side");
-            redraw_counter = 0;
-        }
-        rg_task_delay(50);
+        if (rg_input_read_gamepad() & RG_KEY_B)
+            break;
     }
 
-    // Cleanup: release all pins
-    for (int i = 0; i < DEBUG_PIN_COUNT; i++) {
-        gpio_reset_pin(debug_pins[i].num);
+    if (!connected) {
+        rg_gui_draw_message("CoPlay Host\n\nCancelled.");
+        rg_task_delay(1000);
+        rg_coplay_host_deinit();
+        return;
     }
+
+    rg_display_clear(C_BLACK);
+    rg_gui_draw_message("CoPlay Host\n\nClient connected!\n\nP2 Ready!");
+    rg_task_delay(1000);
 }
 
 #else // !defined(RG_NET_SPI_HOST)
@@ -996,6 +809,7 @@ void rg_coplay_host_start(void)
 void rg_coplay_host_init(void) {}
 bool rg_coplay_wait_for_client(int timeout_ms) { return false; }
 void rg_coplay_send_frame(uint16_t *frame_buffer, int width, int height, coplay_gamepad_t *client_input) {}
+void rg_coplay_send_surface(const rg_surface_t *surface, coplay_gamepad_t *client_input) {}
 bool rg_coplay_is_client_connected(void) { return false; }
 void rg_coplay_host_deinit(void) {}
 void rg_coplay_host_start(void) {}

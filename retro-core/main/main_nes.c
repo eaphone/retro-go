@@ -279,8 +279,7 @@ void nes_main(void)
     #ifdef COPLAY_ENABLED
         // If coplay is active, send frame to client and get P2 input
         if (coplay_active) {
-            rg_coplay_send_frame((uint16_t *)currentUpdate->data,
-                currentUpdate->width, currentUpdate->height, &coplay_p2_input);
+            rg_coplay_send_surface(currentUpdate, &coplay_p2_input);
         }
     #endif
 
@@ -293,6 +292,9 @@ void nes_main(void)
         #ifdef COPLAY_ENABLED
             if (rg_coplay_is_client_connected()) {
                 coplay_active = true;
+                // Nofrendo initializes port 1 as NES_NOTHING; enable the second
+                // joypad so input_update(1, ...) is actually read by the game.
+                input_connect(1, NES_JOYPAD);
                 RG_LOGI("nes: CoPlay host mode activated");
             }
         #endif
@@ -312,7 +314,7 @@ void nes_main(void)
 
     #ifdef COPLAY_ENABLED
         // Map P2 input for NES (player 2)
-        if (coplay_active && coplay_p2_input) {
+        if (coplay_active) {
             int buttons2 = 0;
             if (coplay_p2_input & RG_KEY_START)  buttons2 |= NES_PAD_START;
             if (coplay_p2_input & RG_KEY_SELECT) buttons2 |= NES_PAD_SELECT;

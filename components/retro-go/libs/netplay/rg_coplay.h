@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "rg_surface.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -62,6 +63,8 @@ bool rg_coplay_wait_for_client(int timeout_ms);
  * @param client_input  [out] Receives the client's gamepad state
  */
 void rg_coplay_send_frame(uint16_t *frame_buffer, int width, int height, coplay_gamepad_t *client_input);
+
+void rg_coplay_send_surface(const rg_surface_t *surface, coplay_gamepad_t *client_input);
 
 /**
  * Check if client is still connected.

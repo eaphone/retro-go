@@ -149,9 +149,11 @@
 /****************************************************************************
  * Net                                                                      *
  ****************************************************************************/
-#define RG_NET_SCK                  GPIO_NUM_45
-#define RG_NET_CS                   GPIO_NUM_3
-#define RG_NET_MOSI                 GPIO_NUM_NC
-#define RG_NET_MISO                 GPIO_NUM_12
-#define RG_NET_HS                   GPIO_NUM_NC
+#define RG_NET_SPI_HOST               SPI3_HOST
+#define RG_NET_SCK                  GPIO_NUM_46
+#define RG_NET_CS                   GPIO_NUM_12
+#define RG_NET_MOSI                 GPIO_NUM_19
+#define RG_NET_MISO                 GPIO_NUM_20
+#define RG_NET_HS                   GPIO_NUM_3
 #define FRAME_BUFFER_SIZE           1024
+#define COPLAY_ENABLED              1

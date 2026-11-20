@@ -1,4 +1,5 @@
 #include "rg_system.h"
+#include "rg_docker.h"
 
 #include <sys/time.h>
 #include <stdarg.h>
@@ -438,6 +439,10 @@ rg_app_t *rg_system_init(const rg_config_t *config)
 
     // Do this very early, may be needed to enable serial console
     platform_init();
+
+    // If the control-board dock pin is high, ask the CB for hw_mode. A
+    // non-zero kind means the aiAgent (factory) image should run instead.
+    rg_docker_check_and_switch();
 
 #if defined(ESP_PLATFORM)
     esp_reset_reason_t r_reason = esp_reset_reason();

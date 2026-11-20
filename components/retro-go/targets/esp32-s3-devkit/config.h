@@ -158,6 +158,6 @@
 #define FRAME_BUFFER_SIZE           1024
 #define COPLAY_ENABLED              1
 
-#define DOCKER_MODE_PIN             RG_NET_CS
+#define DOCKER_MODE_PIN             RG_NET_HS
 #define DOCKERUART_RX               RG_NET_SCK
-#define DOCKERUART_TX               RG_NET_HS
+#define DOCKERUART_TX               RG_NET_CS

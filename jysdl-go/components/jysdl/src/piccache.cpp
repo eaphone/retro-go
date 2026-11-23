@@ -404,6 +404,8 @@ int JY_LoadPic(int fileid, int picid, int x, int y, int flag, int value, int col
 
     picid = picid / 2;
 
+    const bool wantWhite = (flag & (0x4 | 0x8 | 0x10)) != 0;
+
     if (fileid < 0 || fileid >= PIC_FILE_NUM || picid < 0 || picid >= pic_file[fileid].num)    // 参数错误
     {
         return 1;
@@ -421,7 +423,7 @@ int JY_LoadPic(int fileid, int picid, int x, int y, int flag, int value, int col
 
         newcache->id = picid;
         newcache->fileid = fileid;
-        LoadPic(fileid, picid, newcache);
+        LoadPic(fileid, picid, newcache, wantWhite);
         ////指定宽度和高度
         //if (newcache->s != NULL && pic_file[fileid].width > 0 && pic_file[fileid].height > 0
         //    && pic_file[fileid].width != newcache->s->w && pic_file[fileid].height != newcache->s->h)
@@ -464,6 +466,37 @@ int JY_LoadPic(int fileid, int picid, int x, int y, int flag, int value, int col
     {
         newcache = pic_file[fileid].pcache[picid];
         newcache->last_use = ++g_cache_tick;
+    }
+
+    if (wantWhite && newcache->t_white == NULL && newcache->t != NULL)
+    {
+        // 之前以普通flag加载过，没有白底副本；重新解码这一张贴图。
+        CacheNode* old = newcache;
+        pic_file[fileid].pcache[picid] = NULL;
+        newcache = new CacheNode();
+        if (newcache)
+        {
+            newcache->id = picid;
+            newcache->fileid = fileid;
+            LoadPic(fileid, picid, newcache, true);
+            if (newcache->t)
+            {
+                pic_file[fileid].pcache[picid] = newcache;
+                newcache->last_use = ++g_cache_tick;
+                delete old;
+            }
+            else
+            {
+                delete newcache;
+                pic_file[fileid].pcache[picid] = old;
+                newcache = old;
+            }
+        }
+        else
+        {
+            pic_file[fileid].pcache[picid] = old;
+            newcache = old;
+        }
     }
 
     if (newcache->t == NULL)    //贴图为空，直接退出
@@ -509,12 +542,15 @@ int JY_LoadPic(int fileid, int picid, int x, int y, int flag, int value, int col
             ynew = y - newcache->yoff;
         }
     }
-    RenderTexture(newcache->t, xnew, ynew, flag, value, color, width, height, rotate, reversal, percent);
+    SDL_Texture* drawtexture = newcache->t;
+    if (newcache->t_white)
+        drawtexture = newcache->t_white;
+    RenderTexture(drawtexture, xnew, ynew, flag, value, color, width, height, rotate, reversal, percent);
     return 0;
 }
 
 // 加载贴图到表面
-int LoadPic(int fileid, int picid, struct CacheNode* cache)
+int LoadPic(int fileid, int picid, struct CacheNode* cache, bool wantWhite)
 {
     SDL_IOStream* fp_SDL;
     int id1, id2;
@@ -575,7 +611,7 @@ int LoadPic(int fileid, int picid, struct CacheNode* cache)
             cache->yoff = *(short*)(data + 6);
             cache->w = w;
             cache->h = h;
-            cache->t = CreateTextureFromRLE(data + 8, w, h, datalong - 8);
+            cache->t = CreateTextureFromRLE(data + 8, w, h, datalong - 8, wantWhite ? &cache->t_white : NULL);
             cache->tt[0] = cache->t;
             //cache->t = SDL_CreateTextureFromSurface(g_Renderer, cache->s);
             //SDL_DestroySurface(cache->s);
@@ -641,7 +677,7 @@ int JY_GetPicXY(int fileid, int picid, int* w, int* h, int* xoff, int* yoff)
 }
 
 //按照原来游戏的RLE格式创建表面
-SDL_Texture* CreateTextureFromRLE(unsigned char* data, int w, int h, int datalong)
+SDL_Texture* CreateTextureFromRLE(unsigned char* data, int w, int h, int datalong, SDL_Texture** white)
 {
     /* bad/corrupt pic header -> huge w*h would overflow malloc and corrupt heap */
     if (data == NULL || w <= 0 || h <= 0 || w > 2048 || h > 2048)
@@ -739,6 +775,29 @@ SDL_Texture* CreateTextureFromRLE(unsigned char* data, int w, int h, int datalon
         return NULL;
     }
     auto tex = SDL_CreateTextureFromSurface(g_Renderer, ps2);
+    if (white)
+    {
+        *white = NULL;
+        Uint32* wdata = (Uint32*)malloc(w * h * 4);
+        if (wdata)
+        {
+            const Uint32 whiteRGB = RMASK | GMASK | BMASK;
+            for (int k = 0; k < w * h; k++)
+                wdata[k] = (data32[k] & AMASK) | whiteRGB;
+            SDL_Surface* ws1 = SDL_CreateSurfaceFrom(w, h, SDL_GetPixelFormatForMasks(32, RMASK, GMASK, BMASK, AMASK), wdata, w * 4);
+            if (ws1)
+            {
+                SDL_Surface* ws2 = SDL_ConvertSurface(ws1, g_Surface->format);
+                if (ws2)
+                {
+                    *white = SDL_CreateTextureFromSurface(g_Renderer, ws2);
+                    SDL_DestroySurface(ws2);
+                }
+                SDL_DestroySurface(ws1);
+            }
+            free(wdata);
+        }
+    }
     SDL_DestroySurface(ps1);
     SDL_DestroySurface(ps2);
     SafeFree(data32);

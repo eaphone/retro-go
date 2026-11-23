@@ -1,4 +1,4 @@
-﻿// 贴图缓存模块
+// 贴图缓存模块
 #pragma once
 
 #include "SDL3/SDL.h"
@@ -20,6 +20,7 @@ struct CacheNode                         //贴图cache链表节点
     {
         if (s) { SDL_DestroySurface(s); }
         //if (t) { SDL_DestroyTexture(t); }
+        if (t_white) { SDL_DestroyTexture(t_white); }
         for (int i = 0; i < TEXTURE_NUM; i++)
         {
             if (tt[i]) { SDL_DestroyTexture(tt[i]); }
@@ -29,6 +30,7 @@ struct CacheNode                         //贴图cache链表节点
 
     SDL_Surface* s = NULL;                      //此贴图对应的表面
     SDL_Texture* t = NULL;                      //此贴图对应的纹理
+    SDL_Texture* t_white = NULL;                //白底副本（保留alpha，用于黑/白/彩色标记）
     int t_count = 1;
     SDL_Texture* tt[TEXTURE_NUM];
     int w = 0;                                  //贴图宽度
@@ -63,12 +65,12 @@ int Init_Cache();
 int JY_PicInit(const char* PalletteFilename);
 int JY_PicLoadFile(const char* idxfilename, const char* grpfilename, int id, int width, int height);
 int JY_LoadPic(int fileid, int picid, int x, int y, int flag, int value,int color = 0, int width = -1, int height = -1, double angle = 0.0, SDL_FlipMode reversal = SDL_FLIP_NONE, int percent = 100);
-int LoadPic(int fileid, int picid, struct CacheNode* cache);
+int LoadPic(int fileid, int picid, struct CacheNode* cache, bool wantWhite = false);
 int JY_LoadPNGPath(const char* path, int fileid, int num, int percent, const char* suffix);
 int JY_LoadPNG(int fileid, int picid, int x, int y, int flag, int value, int percent);
 int JY_GetPNGXY(int fileid, int picid, int* w, int* h, int* xoff, int* yoff);
 int JY_GetPicXY(int fileid, int picid, int* w, int* h, int* xoff, int* yoff);
-SDL_Texture* CreateTextureFromRLE(unsigned char* data, int w, int h, int datalong);
+SDL_Texture* CreateTextureFromRLE(unsigned char* data, int w, int h, int datalong, SDL_Texture** white = NULL);
 int LoadPalette(const char* filename);
 int RenderTexture(SDL_Texture* lps, int x, int y, int flag, int value, int color, int width = -1, int height = -1, double angle = NULL , SDL_FlipMode reversal = SDL_FLIP_NONE, int percent = 100);
 

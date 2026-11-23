@@ -843,6 +843,24 @@ static const char *translations[][RG_LANG_MAX] =
         [RG_LANG_DE] = "Laden",
         [RG_LANG_CHS] = "加载",
     },
+    {
+        [RG_LANG_EN] = "Save screenshot",
+        [RG_LANG_FR] = "Enregistrer la capture",
+        [RG_LANG_DE] = "Screenshot speichern",
+        [RG_LANG_CHS] = "保存截图",
+    },
+    {
+        [RG_LANG_EN] = "Screenshot saved",
+        [RG_LANG_FR] = "Capture enregistrée",
+        [RG_LANG_DE] = "Screenshot gespeichert",
+        [RG_LANG_CHS] = "截图已保存",
+    },
+    {
+        [RG_LANG_EN] = "Could not save screenshot!",
+        [RG_LANG_FR] = "Échec de la capture !",
+        [RG_LANG_DE] = "Screenshot fehlgeschlagen!",
+        [RG_LANG_CHS] = "无法保存截图!",
+    },
     // end of rg_gui.c
 
 

@@ -2136,6 +2136,7 @@ void rg_gui_about_menu(void)
         // {1, _("View credits", NULL, RG_DIALOG_FLAG_NORMAL, NULL},
         {2, _("Debug menu"), NULL, RG_DIALOG_FLAG_NORMAL, NULL},
         {3, _("Reset settings"), NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+        {5, _("Save screenshot"), NULL, app->handlers.screenshot ? RG_DIALOG_FLAG_NORMAL : RG_DIALOG_FLAG_HIDDEN, NULL},
         RG_DIALOG_END,
     };
 
@@ -2153,6 +2154,21 @@ void rg_gui_about_menu(void)
             case 2:
                 rg_gui_debug_menu();
                 break;
+            case 5:
+            {
+                char timestamp[24] = "00000000T000000";
+                char filename[RG_PATH_MAX + 1];
+                time_t now = time(NULL);
+                const struct tm *tm = localtime(&now);
+                if (tm)
+                    strftime(timestamp, sizeof(timestamp), "%Y%m%dT%H%M%S", tm);
+                snprintf(filename, sizeof(filename), RG_STORAGE_ROOT "/screenshot_%s.png", timestamp);
+                if (rg_emu_screenshot(filename, 0, 0))
+                    rg_gui_alert(_("Screenshot saved"), filename);
+                else
+                    rg_gui_alert(_("Could not save screenshot!"), NULL);
+                break;
+            }
             case 3:
                 if (rg_gui_confirm(_("Reset all settings?"), NULL, false)) {
                     rg_storage_delete(RG_BASE_PATH_CACHE);
@@ -2196,7 +2212,6 @@ void rg_gui_debug_menu(void)
         RG_DIALOG_SEPARATOR,
         {0x001, "Reboot to firmware",   NULL, RG_DIALOG_FLAG_NORMAL, NULL},
         {0x002, "Clear cache    ",      NULL, RG_DIALOG_FLAG_NORMAL, NULL},
-        {0x003, "Save screenshot",      NULL, RG_DIALOG_FLAG_NORMAL, NULL},
         {0x004, "Save trace",           NULL, RG_DIALOG_FLAG_NORMAL, NULL},
         {0x005, "Cheats    ",           NULL, RG_DIALOG_FLAG_NORMAL, NULL},
         {0x006, "Crash     ",           NULL, RG_DIALOG_FLAG_NORMAL, NULL},
@@ -2252,9 +2267,6 @@ void rg_gui_debug_menu(void)
     case 0x002:
         rg_storage_delete(RG_BASE_PATH_CACHE);
         rg_system_restart();
-        break;
-    case 0x003:
-        rg_emu_screenshot(RG_STORAGE_ROOT "/screenshot.png", 0, 0);
         break;
     case 0x004:
         rg_system_save_trace(RG_STORAGE_ROOT "/trace.txt", 0);

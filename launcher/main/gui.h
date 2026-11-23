@@ -120,6 +120,8 @@ typedef struct {
     tab_t *tabs[32];
     size_t tabs_count;
     int selected_tab;
+    int last_app_tab;
+    int request_tab;
     int startup_mode;
     int language;
     int browse;

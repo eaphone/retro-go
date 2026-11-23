@@ -410,6 +410,9 @@ static void event_handler(gui_event_t event, tab_t *tab)
     retro_app_t *app = (retro_app_t *)tab->arg;
     retro_file_t *file = (retro_file_t *)(item ? item->arg : NULL);
 
+    if (event == TAB_INIT || event == TAB_ENTER)
+        gui.last_app_tab = gui.selected_tab;
+
     if (event == TAB_INIT)
     {
         application_init(app);
@@ -707,12 +710,15 @@ static void coplay_tab_handler(gui_event_t event, tab_t *tab)
         tab->listbox.items[0].arg = (void *)1;
         tab->listbox.cursor = 0;
     }
-    else if (event == TAB_ACTION)
+    else if (event == TAB_ENTER)
     {
+        int return_tab = gui.last_app_tab;
+        if (return_tab < 0 || return_tab >= (int)gui.tabs_count || return_tab == gui.selected_tab)
+            return_tab = 0;
         rg_coplay_client_run();
-        gui_redraw();
+        gui.request_tab = return_tab;
     }
-    else if (event == TAB_ENTER || event == TAB_LEAVE || event == TAB_SCROLL)
+    else if (event == TAB_LEAVE || event == TAB_SCROLL)
     {
         gui_set_status(tab, NULL, "");
         gui_set_preview(tab, NULL);
@@ -730,7 +736,7 @@ static void aiagent_tab_handler(gui_event_t event, tab_t *tab)
         tab->listbox.items[0].arg = (void *)1;
         tab->listbox.cursor = 0;
     }
-    else if (event == TAB_ACTION)
+    else if (event == TAB_ENTER)
     {
         const uint32_t magic = 0x41494131; /* "AIA1" */
         const esp_partition_t *otadata = esp_partition_find_first(
@@ -749,7 +755,7 @@ static void aiagent_tab_handler(gui_event_t event, tab_t *tab)
             rg_system_restart();
         }
     }
-    else if (event == TAB_ENTER || event == TAB_LEAVE || event == TAB_SCROLL)
+    else if (event == TAB_LEAVE || event == TAB_SCROLL)
     {
         gui_set_status(tab, NULL, "");
         gui_set_preview(tab, NULL);
@@ -791,9 +797,9 @@ void applications_init(void)
 
     // Launcher-native app tabs: selecting the tab directly starts the action.
 #ifdef COPLAY_ENABLED
-    gui_add_tab("coplay", _("CoPlay"), NULL, coplay_tab_handler);
+    gui_add_tab("cp", _("CoPlay"), NULL, coplay_tab_handler);
 #endif
-    gui_add_tab("aiagent", _("aiAgent"), NULL, aiagent_tab_handler);
+    gui_add_tab("ai", _("aiAgent"), NULL, aiagent_tab_handler);
 
     if (rg_system_get_stats().freeMemory > 0x100000)
         crc_cache_init();

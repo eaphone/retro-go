@@ -241,6 +241,23 @@ static void retro_loop(void)
         prev_joystick = gui.joystick;
         joystick = 0;
 
+        if (gui.request_tab >= 0)
+        {
+            int req = gui.request_tab;
+            gui.request_tab = -1;
+            if (req >= 0 && req < (int)gui.tabs_count)
+            {
+                gui_event(TAB_LEAVE, tab);
+                tab = gui_set_current_tab(req);
+                gui.browse = 1;
+                browse_last = 1;
+                if (!tab->initialized)
+                    gui_init_tab(tab);
+                gui_event(TAB_ENTER, tab);
+                redraw_pending = true;
+            }
+        }
+
         if ((gui.joystick = rg_input_read_gamepad()))
         {
             if (prev_joystick != gui.joystick)

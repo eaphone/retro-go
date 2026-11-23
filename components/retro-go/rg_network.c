@@ -217,6 +217,15 @@ void rg_network_wifi_stop(void)
 #endif
 }
 
+bool rg_network_wifi_is_ap_mode(void)
+{
+#ifdef RG_ENABLE_NETWORKING
+    return wifi_config.ap_mode;
+#else
+    return false;
+#endif
+}
+
 rg_network_t rg_network_get_info(void)
 {
     rg_network_t info = {0};

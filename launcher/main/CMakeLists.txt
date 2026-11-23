@@ -1,5 +1,6 @@
 set(COMPONENT_SRCDIRS ".")
 set(COMPONENT_ADD_INCLUDEDIRS ".")
+set(COMPONENT_EMBED_TXTFILES "webui.html")
 register_component()
 rg_setup_compile_options(-O2 -Wno-error=format -Wno-error=char-subscripts)
 

@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Retro-Go · 网络 / 文件管理</title>
+<style>
+:root{--bg:#0d1018;--card:#171b26;--line:#2a3040;--text:#e8ecf5;--dim:#8b95ab;--accent:#ffaa5a;--green:#5adc96;--red:#ff6060;--blue:#6eb4ff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+a{color:var(--blue);text-decoration:none}
+a:hover{text-decoration:underline}
+header{position:sticky;top:0;z-index:9;background:rgba(13,16,24,.94);backdrop-filter:blur(10px);border-bottom:1px solid var(--line);padding:14px 18px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.logo{width:34px;height:34px;border-radius:11px;background:linear-gradient(135deg,#ffb35c,#ff6f91);display:grid;place-items:center;font-size:19px}
+h1{font-size:17px;margin:0;font-weight:650}
+.sub{color:var(--dim);font-size:12px}
+.spacer{flex:1}
+.chip{font-size:12px;padding:4px 9px;border-radius:999px;border:1px solid var(--line);color:var(--dim);white-space:nowrap}
+.chip.on{color:var(--green);border-color:#2c5a41}
+.chip.warn{color:var(--accent);border-color:#5a452c}
+main{max-width:900px;margin:0 auto;padding:18px}
+nav{display:flex;gap:6px;overflow:auto;margin-bottom:14px}
+nav button{border:1px solid var(--line);background:var(--card);color:var(--dim);padding:8px 14px;border-radius:10px;cursor:pointer;white-space:nowrap}
+nav button.active{color:#16181f;background:var(--accent);border-color:var(--accent);font-weight:650}
+section{display:none}
+section.active{display:block}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:14px}
+.card h2{font-size:14px;margin:0 0 12px;color:var(--accent);font-weight:600}
+label{display:block;color:var(--dim);font-size:12px;margin:10px 0 5px}
+input,select,textarea{width:100%;background:#0e121b;color:var(--text);border:1px solid var(--line);border-radius:9px;padding:10px 11px;font:inherit;outline:none}
+textarea{resize:vertical}
+input:focus,select:focus,textarea:focus{border-color:var(--accent)}
+input[readonly]{color:var(--dim)}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:620px){.row{grid-template-columns:1fr}}
+.hint{color:var(--dim);font-size:12px;margin-top:6px}
+.btn{border:0;border-radius:10px;padding:10px 16px;font:inherit;font-weight:600;cursor:pointer;background:var(--accent);color:#191307}
+.btn.ghost{background:#232938;color:var(--text);border:1px solid var(--line)}
+.btn.danger{background:#392028;color:#ff9a9a;border:1px solid #5a2c35}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.actions{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:16px}
+pre{background:#0a0d14;border:1px solid var(--line);border-radius:10px;padding:12px;overflow:auto;font-size:12px;color:#a8d1ff;max-height:320px}
+.progress{height:8px;background:#0a0d14;border-radius:99px;overflow:hidden;margin-top:10px}
+.progress i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),#ff7b7b);transition:width .3s}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(80px);background:#232938;border:1px solid var(--line);padding:10px 18px;border-radius:99px;opacity:0;transition:.25s;z-index:20}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.foot{color:var(--dim);font-size:12px;text-align:center;padding:8px 0 24px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{color:var(--dim);font-weight:500;border-bottom:1px solid var(--line);padding:6px 4px}
+td{padding:7px 4px;border-bottom:1px solid #1e2432;word-break:break-all}
+td:last-child{text-align:right;white-space:nowrap}
+#fm-drop{border:2px dashed var(--line);border-radius:12px;padding:18px;text-align:center;color:var(--dim);margin:12px 0;cursor:pointer}
+#fm-drop:hover{border-color:var(--accent);color:var(--text)}
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">🎮</div>
+  <div><h1>Retro-Go</h1><div class="sub" id="devid">ESP32 · 正在读取状态…</div></div>
+  <div class="spacer"></div>
+  <span class="chip" id="c-wifi">WiFi</span>
+  <span class="chip" id="c-sd">SD</span>
+  <span class="chip" id="c-bat">--%</span>
+</header>
+<main>
+  <nav>
+    <button data-tab="net" class="active">网络</button>
+    <button data-tab="files">文件管理</button>
+  </nav>
+
+  <section id="net" class="active">
+    <div class="card">
+      <h2>当前网络</h2>
+      <div class="row">
+        <div><label>Wi-Fi 状态</label><input id="net-state" readonly value="读取中…"></div>
+        <div><label>IP 地址</label><input id="net-ip" readonly></div>
+      </div>
+      <div class="row">
+        <div><label>网络名称 (SSID)</label><input id="net-ssid" readonly></div>
+        <div><label>信号 / 信道</label><input id="net-signal" readonly></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>接入 Wi-Fi</h2>
+      <div class="row">
+        <div><label>Wi-Fi 名称 (SSID)</label><input id="wifi_ssid" maxlength="32" placeholder="家里/公司的 2.4G Wi-Fi"></div>
+        <div><label>密码</label><input id="wifi_pass" type="password" maxlength="64" placeholder="留空表示开放网络"></div>
+      </div>
+      <label>其他已知 Wi-Fi（每行一个：SSID,密码）</label>
+      <textarea id="wifi_list" rows="3" placeholder="公司WiFi,password2"></textarea>
+      <div class="actions"><button class="btn ghost" type="button" onclick="scan()">扫描附近 Wi-Fi</button><span class="hint" id="scan-hint" style="margin:0"></span></div>
+      <div id="scan-list"></div>
+      <div class="hint">第一个网络为默认连接；最多保存 5 个网络。</div>
+    </div>
+
+    <div class="card">
+      <h2>配置热点 (AP)</h2>
+      <div class="row">
+        <div><label>热点名称</label><input id="ap_ssid" maxlength="32" placeholder="retro-go"></div>
+        <div><label>热点密码（至少 8 位）</label><input id="ap_pass" maxlength="64" placeholder="留空表示开放热点"></div>
+      </div>
+      <label style="display:flex;align-items:center;gap:8px;margin-top:14px"><input id="ap_only" type="checkbox" style="width:auto"> 仅热点模式（不连接路由器）</label>
+      <div class="hint">热点默认地址 http://192.168.4.1/ ，默认 SSID / 密码为 retro-go / retro-go。</div>
+    </div>
+
+    <div class="card">
+      <h2>保存与维护</h2>
+      <div class="actions" style="margin-top:0">
+        <button class="btn" type="button" id="save-btn" onclick="saveNetwork()">保存并重启</button>
+        <button class="btn ghost" type="button" onclick="load()">重新读取</button>
+        <button class="btn danger" type="button" onclick="reboot()">重启设备</button>
+      </div>
+      <div class="hint" id="save-hint">修改 Wi-Fi 配置后设备会重启。若新网络不可用，请在设备菜单中重新配置。</div>
+    </div>
+
+    <div class="card">
+      <h2>设备状态</h2>
+      <pre id="status">读取中…</pre>
+      <div class="actions"><button class="btn ghost" type="button" onclick="refresh()">刷新</button></div>
+    </div>
+  </section>
+
+  <section id="files">
+    <div class="card">
+      <h2>SD 卡文件</h2>
+      <div class="actions" style="align-items:center;gap:8px;margin-top:0">
+        <button class="btn ghost" type="button" id="fm-up">上级</button>
+        <button class="btn ghost" type="button" id="fm-refresh">刷新</button>
+        <button class="btn ghost" type="button" id="fm-mkdir">新建文件夹</button>
+        <span class="hint" id="fm-path" style="margin:0">/</span>
+      </div>
+      <div id="fm-drop">把文件拖到这里上传（或点击选择文件）</div>
+      <input type="file" id="fm-input" multiple hidden>
+      <div class="progress"><i id="fm-progress"></i></div>
+      <div class="hint" id="fm-status"></div>
+      <table id="fm-list">
+        <thead><tr><th style="text-align:left">名称</th><th style="text-align:right">大小</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+  <div class="foot">Retro-Go · 网络 / 文件管理 · ESP32</div>
+</main>
+<div class="toast" id="toast"></div>
+<script>
+const $ = id => document.getElementById(id);
+let cfg = {};
+let rebooting = false;
+
+function toast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  setTimeout(() => t.classList.remove("show"), 2400);
+}
+
+function showTab(name, updateUrl) {
+  const tabs = [...document.querySelectorAll("nav button")];
+  const b = tabs.find(x => x.dataset.tab === name) || tabs[0];
+  tabs.forEach(x => x.classList.toggle("active", x === b));
+  document.querySelectorAll("section").forEach(x => x.classList.toggle("active", x.id === b.dataset.tab));
+  if (updateUrl !== false) history.replaceState(null, "", "?tab=" + b.dataset.tab);
+  if (b.dataset.tab === "files" && typeof fmLoad === "function") fmLoad(fmPath);
+}
+
+async function api(path, opt) {
+  const r = await fetch(path, opt);
+  const type = r.headers.get("content-type") || "";
+  const data = type.includes("json") ? await r.json() : await r.text();
+  if (!r.ok) throw new Error((data && data.error) ? data.error : ("HTTP " + r.status));
+  return data;
+}
+
+function wifiStateText(s) {
+  return {disabled: "已关闭", disconnected: "未连接", connecting: "连接中…", connected: "已连接"}[s] || String(s || "未知");
+}
+
+function paintConfig() {
+  const nets = cfg.wifi_list || [];
+  $("wifi_ssid").value = nets.length ? (nets[0].ssid || "") : "";
+  $("wifi_pass").value = nets.length ? (nets[0].pass || "") : "";
+  $("wifi_list").value = nets.slice(1).map(n => `${n.ssid},${n.pass || ""}`).join("\n");
+  $("ap_ssid").value = cfg.ap_ssid || "retro-go";
+  $("ap_pass").value = cfg.ap_pass || "";
+  $("ap_only").checked = !!cfg.ap_only;
+  $("devid").textContent = `${cfg.device || "ESP32"} · ${cfg.ip || ""}`;
+}
+
+async function refresh() {
+  try {
+    const s = await api("/api/status");
+    $("status").textContent = JSON.stringify(s, null, 2);
+    $("c-wifi").className = "chip " + (s.wifi_state === "connected" ? "on" : "warn");
+    $("c-wifi").textContent = s.wifi_state === "connected" ? (s.ap_mode ? "热点模式" : "WiFi 已连接") : "WiFi " + wifiStateText(s.wifi_state);
+    $("c-sd").className = "chip " + (s.sdcard ? "on" : "warn");
+    $("c-sd").textContent = s.sdcard ? "SD 就绪" : "无 SD 卡";
+    $("c-bat").textContent = s.battery_present ? (s.charging ? "⚡" : "") + s.battery + "%" : "USB";
+    $("net-state").value = wifiStateText(s.wifi_state) + (s.ap_mode ? "（热点）" : "");
+    $("net-ip").value = s.ip || "-";
+    $("net-ssid").value = s.wifi_ssid || "-";
+    $("net-signal").value = s.wifi_state === "connected" ? `${s.rssi} dBm / ${s.channel}` : "-";
+    $("devid").textContent = `${s.device || "ESP32"} · ${s.ip || ""}`;
+  } catch (e) {
+    $("net-state").value = "连接中断";
+  }
+}
+
+async function load() {
+  try {
+    cfg = await api("/api/config");
+    paintConfig();
+  } catch (e) {
+    toast("读取配置失败: " + e.message);
+  }
+  refresh();
+}
+
+async function scan() {
+  const hint = $("scan-hint"), list = $("scan-list");
+  hint.textContent = "扫描中…";
+  list.innerHTML = "";
+  try {
+    const arr = await api("/api/scan");
+    hint.textContent = `发现 ${arr.length} 个网络`;
+    const esc = s => String(s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+    list.innerHTML = arr.map(a => `<div class="actions" style="margin-top:8px"><button class="btn ghost scan-item" type="button" style="flex:1;text-align:left" data-ssid="${encodeURIComponent(a.ssid)}">${esc(a.ssid) || "&lt;隐藏&gt;"} <span class="hint">${a.rssi}dBm · ${esc(a.auth)}</span></button></div>`).join("");
+    list.querySelectorAll(".scan-item").forEach(b => b.onclick = () => {
+      $("wifi_ssid").value = decodeURIComponent(b.dataset.ssid);
+      $("wifi_pass").focus();
+      toast("已选择 " + decodeURIComponent(b.dataset.ssid));
+    });
+  } catch (e) {
+    hint.textContent = "扫描失败: " + e.message;
+  }
+}
+
+async function saveNetwork() {
+  if (rebooting) return;
+  const nets = [];
+  const ssid = $("wifi_ssid").value.trim();
+  if (ssid) nets.push({ssid: ssid, pass: $("wifi_pass").value});
+  for (const line of ($("wifi_list").value || "").split("\n")) {
+    const s = line.trim();
+    if (!s) continue;
+    const i = s.indexOf(",");
+    const nssid = (i < 0 ? s : s.slice(0, i)).trim();
+    const npass = i < 0 ? "" : s.slice(i + 1);
+    if (!nssid || nets.some(n => n.ssid === nssid)) continue;
+    nets.push({ssid: nssid, pass: npass});
+  }
+  const apOnly = $("ap_only").checked;
+  if (!apOnly && nets.length === 0) {
+    toast("请先填写 Wi-Fi 名称");
+    return;
+  }
+  if (nets.length > 5) {
+    toast("最多保存 5 个网络");
+    return;
+  }
+  const body = {
+    wifi_list: nets,
+    ap_ssid: $("ap_ssid").value.trim() || "retro-go",
+    ap_pass: $("ap_pass").value,
+    ap_only: apOnly
+  };
+  const btn = $("save-btn");
+  btn.disabled = true;
+  $("save-hint").textContent = "正在保存…";
+  try {
+    await api("/api/config", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    toast("已保存，设备重启中…");
+    $("save-hint").textContent = apOnly
+      ? "配置已保存。设备将以热点模式重启，请连接热点后访问 http://192.168.4.1/"
+      : "配置已保存。设备重启后可能会获得新的 IP，请留意设备屏幕。";
+    rebooting = true;
+    try {
+      await api("/api/reboot", {method: "POST"});
+    } catch (e) {}
+    waitReboot();
+  } catch (e) {
+    btn.disabled = false;
+    $("save-hint").textContent = "保存失败: " + e.message;
+    toast("保存失败");
+  }
+}
+
+async function reboot() {
+  if (rebooting) return;
+  if (!confirm("确认重启设备？")) return;
+  try {
+    await api("/api/reboot", {method: "POST"});
+    toast("正在重启…");
+    $("save-hint").textContent = "设备正在重启…";
+    rebooting = true;
+    waitReboot();
+  } catch (e) {
+    toast("重启失败: " + e.message);
+  }
+}
+
+async function waitReboot() {
+  await new Promise(r => setTimeout(r, 1800));
+  for (let i = 0; i < 24; i++) {
+    try {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 1500);
+      const r = await fetch("/api/status", {signal: ctl.signal, cache: "no-store"});
+      clearTimeout(timer);
+      if (r.ok) {
+        location.reload();
+        return;
+      }
+    } catch (e) {}
+    await new Promise(r => setTimeout(r, 1500));
+  }
+  rebooting = false;
+  $("save-btn").disabled = false;
+  $("save-hint").textContent = "设备未在预期时间内恢复。请检查设备屏幕上的 Wi-Fi 状态，或在设备菜单中重新配置。";
+  toast("设备未响应");
+}
+
+/* SD card file manager */
+let fmPath = "/";
+const fmtSize = s => s > 1048576 ? (s / 1048576).toFixed(1) + " MB" : s > 1024 ? (s / 1024).toFixed(1) + " KB" : s + " B";
+const escHtml = s => String(s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const joinPath = (dir, name) => dir === "/" ? ("/" + name) : (dir + "/" + name);
+
+async function fmLoad(path) {
+  try {
+    const j = await api("/api/files?path=" + encodeURIComponent(path));
+    fmPath = j.path || path;
+    $("fm-path").textContent = fmPath;
+    const rows = (j.files || []).sort((a, b) => (b.dir - a.dir) || String(a.name).localeCompare(String(b.name)));
+    const tbody = $("fm-list").querySelector("tbody");
+    tbody.innerHTML = rows.map(f => {
+      const p = joinPath(fmPath, f.name), n = escHtml(f.name);
+      const del = `<a href="#" data-del="${encodeURIComponent(p)}">删除</a>`;
+      return f.dir
+        ? `<tr><td><a href="#" data-dir="${encodeURIComponent(p)}">📁 ${n}</a></td><td style="text-align:right">—</td><td>${del}</td></tr>`
+        : `<tr><td><a href="/api/files/download?path=${encodeURIComponent(p)}">📄 ${n}</a></td><td style="text-align:right">${fmtSize(f.size || 0)}</td><td><a href="/api/files/download?path=${encodeURIComponent(p)}">下载</a> · ${del}</td></tr>`;
+    }).join("") || `<tr><td colspan="3" class="hint">空目录</td></tr>`;
+    tbody.querySelectorAll("a[data-dir]").forEach(a => a.onclick = e => {
+      e.preventDefault();
+      fmLoad(decodeURIComponent(a.dataset.dir));
+    });
+    tbody.querySelectorAll("a[data-del]").forEach(a => a.onclick = async e => {
+      e.preventDefault();
+      const p = decodeURIComponent(a.dataset.del);
+      if (!confirm("删除 " + p + " ？")) return;
+      try {
+        await api("/api/files/delete?path=" + encodeURIComponent(p), {method: "POST"});
+        fmLoad(fmPath);
+      } catch (err) {
+        $("fm-status").textContent = "删除失败: " + err.message;
+      }
+    });
+    $("fm-status").textContent = j.truncated ? "目录内容过多，仅显示前 300 项" : "";
+  } catch (e) {
+    $("fm-status").textContent = "读取失败: " + e.message;
+  }
+}
+
+function fmUpload(file) {
+  return new Promise(resolve => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/files/upload?path=" + encodeURIComponent(fmPath) + "&name=" + encodeURIComponent(file.name));
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable) $("fm-progress").style.width = Math.round(e.loaded * 100 / e.total) + "%";
+    };
+    xhr.onload = () => {
+      $("fm-status").textContent = (xhr.status === 200 ? "已上传 " : "上传失败 ") + file.name;
+      resolve();
+    };
+    xhr.onerror = () => {
+      $("fm-status").textContent = "上传失败 " + file.name;
+      resolve();
+    };
+    xhr.send(file);
+  });
+}
+
+async function fmUploadMany(files) {
+  for (const f of files) await fmUpload(f);
+  $("fm-progress").style.width = "0%";
+  fmLoad(fmPath);
+}
+
+$("fm-up").onclick = () => {
+  if (fmPath !== "/") fmLoad(fmPath.replace(/\/[^/]+$/, "") || "/");
+};
+$("fm-refresh").onclick = () => fmLoad(fmPath);
+$("fm-mkdir").onclick = async () => {
+  const name = prompt("新建文件夹名称");
+  if (!name) return;
+  try {
+    await api("/api/files/mkdir?path=" + encodeURIComponent(fmPath) + "&name=" + encodeURIComponent(name), {method: "POST"});
+    fmLoad(fmPath);
+  } catch (e) {
+    $("fm-status").textContent = "创建失败: " + e.message;
+  }
+};
+
+const drop = $("fm-drop"), input = $("fm-input");
+drop.onclick = () => input.click();
+input.onchange = () => {
+  if (input.files.length) fmUploadMany([...input.files]);
+  input.value = "";
+};
+["dragenter", "dragover"].forEach(ev => drop.addEventListener(ev, e => {
+  e.preventDefault();
+  drop.style.borderColor = "var(--accent)";
+}));
+["dragleave", "drop"].forEach(ev => drop.addEventListener(ev, e => {
+  e.preventDefault();
+  drop.style.borderColor = "var(--line)";
+}));
+drop.addEventListener("drop", e => {
+  if (e.dataTransfer.files.length) fmUploadMany([...e.dataTransfer.files]);
+});
+
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => showTab(b.dataset.tab));
+showTab(new URLSearchParams(location.search).get("tab") || "net", false);
+load();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

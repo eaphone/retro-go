@@ -2216,6 +2216,9 @@ void rg_gui_debug_menu(void)
         {0x005, "Cheats    ",           NULL, RG_DIALOG_FLAG_NORMAL, NULL},
         {0x006, "Crash     ",           NULL, RG_DIALOG_FLAG_NORMAL, NULL},
         {0x007, "Log=debug ",           NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+#ifdef RG_MIC_ENABLED
+        {0x008, "Mic test  ",           NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+#endif
         RG_DIALOG_END
     };
 
@@ -2279,6 +2282,12 @@ void rg_gui_debug_menu(void)
     case 0x007:
         rg_system_set_log_level(RG_LOG_DEBUG);
         break;
+#ifdef RG_MIC_ENABLED
+    case 0x008:
+        rg_input_wait_for_key(RG_KEY_ANY, false, 1000);
+        rg_mic_test_run();
+        break;
+#endif
     case 0x100:
         rg_display_clear(C_BLACK);
         rg_display_set_geometry(

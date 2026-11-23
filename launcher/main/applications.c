@@ -1,4 +1,8 @@
 #include <rg_system.h>
+#include <esp_partition.h>
+#ifdef COPLAY_ENABLED
+#include <rg_coplay.h>
+#endif
 #include <stdlib.h>
 #include <stdio.h>
 #include <ctype.h>
@@ -692,6 +696,66 @@ static retro_app_t *application(const char *desc, const char *name, const char *
     return app;
 }
 
+#ifdef COPLAY_ENABLED
+static void coplay_tab_handler(gui_event_t event, tab_t *tab)
+{
+    if (event == TAB_INIT)
+    {
+        gui_resize_list(tab, 1);
+        snprintf(tab->listbox.items[0].text, sizeof(tab->listbox.items[0].text), "%s", _("CoPlay Client"));
+        tab->listbox.items[0].group = 1;
+        tab->listbox.items[0].arg = (void *)1;
+        tab->listbox.cursor = 0;
+    }
+    else if (event == TAB_ACTION)
+    {
+        rg_coplay_client_run();
+        gui_redraw();
+    }
+    else if (event == TAB_ENTER || event == TAB_LEAVE || event == TAB_SCROLL)
+    {
+        gui_set_status(tab, NULL, "");
+        gui_set_preview(tab, NULL);
+    }
+}
+#endif
+
+static void aiagent_tab_handler(gui_event_t event, tab_t *tab)
+{
+    if (event == TAB_INIT)
+    {
+        gui_resize_list(tab, 1);
+        snprintf(tab->listbox.items[0].text, sizeof(tab->listbox.items[0].text), "%s", _("Switch to aiAgent"));
+        tab->listbox.items[0].group = 1;
+        tab->listbox.items[0].arg = (void *)1;
+        tab->listbox.cursor = 0;
+    }
+    else if (event == TAB_ACTION)
+    {
+        const uint32_t magic = 0x41494131; /* "AIA1" */
+        const esp_partition_t *otadata = esp_partition_find_first(
+            ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, NULL);
+        esp_err_t err = otadata ? esp_partition_erase_range(otadata, 0, otadata->size)
+                                : ESP_ERR_NOT_FOUND;
+        if (err == ESP_OK)
+            err = esp_partition_write(otadata, 0, &magic, sizeof(magic));
+        if (err != ESP_OK)
+        {
+            RG_LOGE("Unable to request aiAgent boot: 0x%x", err);
+        }
+        else
+        {
+            RG_LOGI("Requested aiAgent boot; restarting...");
+            rg_system_restart();
+        }
+    }
+    else if (event == TAB_ENTER || event == TAB_LEAVE || event == TAB_SCROLL)
+    {
+        gui_set_status(tab, NULL, "");
+        gui_set_preview(tab, NULL);
+    }
+}
+
 void applications_init(void)
 {
     application("Nintendo Entertainment System", "nes", "nes fc fds nsf zip", "retro-core", 16);
@@ -724,6 +788,12 @@ void applications_init(void)
 
     // Special app to bootstrap native esp32 binaries from the SD card
     // application("Bootstrap", "apps", "bin elf", "bootstrap", 0);
+
+    // Launcher-native app tabs: selecting the tab directly starts the action.
+#ifdef COPLAY_ENABLED
+    gui_add_tab("coplay", _("CoPlay"), NULL, coplay_tab_handler);
+#endif
+    gui_add_tab("aiagent", _("aiAgent"), NULL, aiagent_tab_handler);
 
     if (rg_system_get_stats().freeMemory > 0x100000)
         crc_cache_init();

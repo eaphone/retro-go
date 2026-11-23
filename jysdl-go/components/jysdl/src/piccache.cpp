@@ -1185,53 +1185,24 @@ int RenderTexture(SDL_Texture* lps, int x, int y, int flag, int value, int color
         if ((flag & 0x4) || (flag & 0x8) || (flag & 0x10))    // 4-黑, 8-白, 16-颜色
         {
             // 4-黑, 8-白, 16-颜色
-            if (flag & 0x4)
+            // Draw the marker sprite directly, exactly like the working black
+            // variant. Only the color modulation differs, so the white/color
+            // diamonds keep the same size and orientation as the black one.
+            Uint8 r = 32, g = 32, b = 32;
+            if (flag & 0x8)
             {
-                SDL_SetTextureColorMod(lps, 32, 32, 32);
-                SDL_SetTextureBlendMode(lps, SDL_BLENDMODE_BLEND);
-                SDL_SetTextureAlphaMod(lps, (Uint8)value);
-                RenderToTexture(lps, NULL, g_Texture, &rect, rotate, NULL, reversal);
+                r = g = b = 255;
             }
-            else if (flag & 0x8)
+            else if (flag & 0x10)
             {
-                SDL_SetTextureColorMod(lps, 255, 255, 255);
-                SDL_SetTextureBlendMode(lps, SDL_BLENDMODE_NONE);
-                SDL_SetTextureAlphaMod(lps, 255);
-                RenderToTexture(lps, NULL, g_TextureTmp, &rect, rotate, NULL, reversal);
-                SDL_SetTextureBlendMode(lps, SDL_BLENDMODE_ADD);
-                SDL_SetRenderDrawColor(g_Renderer, 255, 255, 255, 255);
-                SDL_SetRenderDrawBlendMode(g_Renderer, SDL_BLENDMODE_ADD);
-                SDL_RenderFillRect(g_Renderer, &rect);
-                SDL_SetTextureColorMod(g_TextureTmp, 255, 255, 255);
-                SDL_SetTextureBlendMode(g_TextureTmp, SDL_BLENDMODE_BLEND);
-                SDL_SetTextureAlphaMod(g_TextureTmp, (Uint8)value);
-                RenderToTexture(g_TextureTmp, &rect, g_Texture, &rect, rotate, NULL, reversal);
-                SDL_SetTextureAlphaMod(g_TextureTmp, 255);
+                r = (Uint8)((color & RMASK) >> 16);
+                g = (Uint8)((color & GMASK) >> 8);
+                b = (Uint8)((color & BMASK));
             }
-            else
-            {
-                Uint8 r = (Uint8)((color & RMASK) >> 16);
-                Uint8 g = (Uint8)((color & GMASK) >> 8);
-                Uint8 b = (Uint8)((color & BMASK));
-                Uint8 a = 255;
-                SDL_SetTextureColorMod(lps, 255, 255, 255);
-                SDL_SetTextureBlendMode(lps, SDL_BLENDMODE_NONE);
-                SDL_SetTextureAlphaMod(lps, 255);
-                RenderToTexture(lps, NULL, g_TextureTmp, &rect, rotate, NULL, reversal);
-                SDL_SetTextureBlendMode(lps, SDL_BLENDMODE_ADD);
-                SDL_SetRenderDrawColor(g_Renderer, r, g, b, a);
-                SDL_SetRenderDrawBlendMode(g_Renderer, SDL_BLENDMODE_ADD);
-                SDL_RenderFillRect(g_Renderer, &rect);
-                SDL_SetTextureColorMod(g_TextureTmp, 255, 255, 255);
-                SDL_SetTextureBlendMode(g_TextureTmp, SDL_BLENDMODE_BLEND);
-                SDL_SetTextureAlphaMod(g_TextureTmp, (Uint8)value);
-                RenderToTexture(g_TextureTmp, &rect, g_Texture, &rect, rotate, NULL, reversal);
-                SDL_SetTextureAlphaMod(g_TextureTmp, 255);
-                //SDL_SetTextureColorMod(lps, r, g, b);
-                //SDL_SetTextureBlendMode(lps, SDL_BLENDMODE_BLEND);
-                //SDL_SetTextureAlphaMod(lps, (Uint8)value);
-                //RenderToTexture(lps, NULL, g_Texture, &rect);
-            }
+            SDL_SetTextureColorMod(lps, r, g, b);
+            SDL_SetTextureBlendMode(lps, SDL_BLENDMODE_BLEND);
+            SDL_SetTextureAlphaMod(lps, (Uint8)value);
+            RenderToTexture(lps, NULL, g_Texture, &rect, rotate, NULL, reversal);
         }
         else
         {

@@ -797,9 +797,13 @@ void applications_init(void)
 
     // Launcher-native app tabs: selecting the tab directly starts the action.
 #ifdef COPLAY_ENABLED
-    gui_add_tab("cp", _("CoPlay"), NULL, coplay_tab_handler);
+    tab_t *coplay_tab = gui_add_tab("cp", _("CoPlay"), NULL, coplay_tab_handler);
+    if (coplay_tab)
+        coplay_tab->auto_trigger = true;
 #endif
-    gui_add_tab("ai", _("aiAgent"), NULL, aiagent_tab_handler);
+    tab_t *aiagent_tab = gui_add_tab("ai", _("aiAgent"), NULL, aiagent_tab_handler);
+    if (aiagent_tab)
+        aiagent_tab->auto_trigger = true;
 
     if (rg_system_get_stats().freeMemory > 0x100000)
         crc_cache_init();

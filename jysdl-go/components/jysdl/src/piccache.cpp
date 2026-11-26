@@ -543,7 +543,7 @@ int JY_LoadPic(int fileid, int picid, int x, int y, int flag, int value, int col
         }
     }
     SDL_Texture* drawtexture = newcache->t;
-    if (newcache->t_white)
+    if ((flag & (0x4 | 0x8 | 0x10)) && newcache->t_white)
         drawtexture = newcache->t_white;
     RenderTexture(drawtexture, xnew, ynew, flag, value, color, width, height, rotate, reversal, percent);
     return 0;

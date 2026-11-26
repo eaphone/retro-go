@@ -23,6 +23,9 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/task.h>
 #include <driver/spi_master.h>
 #include <driver/spi_slave.h>
 #include <driver/gpio.h>
@@ -39,6 +42,7 @@
 #endif
 
 #define COPLAY_QUEUE_DEPTH          3
+#define COPLAY_TX_DEPTH             2
 #define COPLAY_TIMEOUT_MS           1000
 #define COPLAY_HEADER_BYTES         8
 #define COPLAY_FRAME_HDR_BYTES      16
@@ -54,7 +58,7 @@
 // State
 // ---------------------------------------------------------------------------
 static bool coplay_initialized = false;
-static bool coplay_connected = false;
+static volatile bool coplay_connected = false;
 
 static spi_device_handle_t spi_host_handle;
 static spi_host_device_t spi_host = RG_NET_SPI_HOST;
@@ -64,6 +68,24 @@ static uint8_t frame_seq = 0;
 
 // Host-side packed frame (only used when the source surface is not packed).
 static uint8_t *host_frame_buf;
+
+// Asynchronous host sender: the emulator only copies a frame into one of
+// these buffers and returns; a task pinned to the other core streams it.
+typedef struct
+{
+    int idx;
+    uint32_t payload_size;
+} coplay_tx_req_t;
+
+static uint8_t *host_tx_buf[COPLAY_TX_DEPTH];
+static uint8_t host_tx_hdr[COPLAY_TX_DEPTH][COPLAY_FRAME_HDR_TOTAL];
+static QueueHandle_t host_tx_queue;
+static QueueHandle_t host_tx_free;
+static TaskHandle_t host_tx_task;
+static bool host_tx_ready;
+static volatile uint16_t client_input_shared;
+
+static void coplay_tx_task(void *arg);
 // Palette converted to RGB565 little-endian for the client's surface.
 static uint16_t client_palette[256];
 
@@ -219,6 +241,35 @@ void rg_coplay_host_init(void)
     gpio_config(&io_conf);
     gpio_set_level(RG_NET_HS, HS_IDLE);
 
+    host_tx_ready = true;
+    for (int i = 0; i < COPLAY_TX_DEPTH; i++) {
+        host_tx_buf[i] = rg_alloc(COPLAY_FRAME_SIZE, MEM_SLOW);
+        if (!host_tx_buf[i])
+            host_tx_ready = false;
+    }
+    if (host_tx_ready) {
+        host_tx_queue = xQueueCreate(COPLAY_TX_DEPTH, sizeof(coplay_tx_req_t));
+        host_tx_free = xQueueCreate(COPLAY_TX_DEPTH, sizeof(int));
+        if (!host_tx_queue || !host_tx_free)
+            host_tx_ready = false;
+        else {
+            for (int i = 0; i < COPLAY_TX_DEPTH; i++)
+                xQueueSend(host_tx_free, &i, 0);
+            if (xTaskCreatePinnedToCore(coplay_tx_task, "coplay_tx", 6144, NULL, 5,
+                                        &host_tx_task, 1) != pdPASS)
+                host_tx_ready = false;
+        }
+    }
+    if (!host_tx_ready) {
+        if (host_tx_task) { vTaskDelete(host_tx_task); host_tx_task = NULL; }
+        if (host_tx_queue) { vQueueDelete(host_tx_queue); host_tx_queue = NULL; }
+        if (host_tx_free) { vQueueDelete(host_tx_free); host_tx_free = NULL; }
+        for (int i = 0; i < COPLAY_TX_DEPTH; i++) {
+            if (host_tx_buf[i]) { free(host_tx_buf[i]); host_tx_buf[i] = NULL; }
+        }
+        RG_LOGW("coplay: async sender unavailable, using synchronous send");
+    }
+
     frame_seq = 0;
     coplay_initialized = true;
     coplay_connected = false;
@@ -282,10 +333,42 @@ static void send_frame_payload(const uint8_t *payload, uint32_t payload_size)
     }
 }
 
+// Runs on core 1. The emulator's main loop only copies a frame into a TX
+// buffer and queues it; the long SPI transfer no longer stalls the host.
+static void coplay_tx_task(void *arg)
+{
+    (void)arg;
+    coplay_tx_req_t req;
+    uint8_t rx[COPLAY_FRAME_HDR_TOTAL];
+
+    while (xQueueReceive(host_tx_queue, &req, portMAX_DELAY) == pdTRUE) {
+        if (coplay_connected) {
+            gpio_set_level(RG_NET_HS, HS_ACTIVE);
+            memset(rx, 0, sizeof(rx));
+            spi_transaction_t ht = {
+                .length = COPLAY_FRAME_HDR_TOTAL * 8,
+                .tx_buffer = host_tx_hdr[req.idx],
+                .rx_buffer = rx,
+            };
+            if (spi_device_transmit(spi_host_handle, &ht) == ESP_OK) {
+                client_input_shared = (uint16_t)(rx[0] | ((uint16_t)rx[1] << 8));
+                rg_task_delay(2);
+                send_frame_payload(host_tx_buf[req.idx], req.payload_size);
+            } else {
+                RG_LOGE("coplay: frame header send failed");
+                coplay_connected = false;
+            }
+            gpio_set_level(RG_NET_HS, HS_IDLE);
+        }
+        xQueueSend(host_tx_free, &req.idx, 0);
+    }
+    vTaskDelete(NULL);
+}
+
 void rg_coplay_send_surface(const rg_surface_t *surface, coplay_gamepad_t *client_input)
 {
     if (client_input)
-        *client_input = 0;
+        *client_input = (coplay_gamepad_t)client_input_shared;
 
     if (!coplay_initialized || !coplay_connected || !surface || !surface->data)
         return;
@@ -317,9 +400,32 @@ void rg_coplay_send_surface(const rg_surface_t *surface, coplay_gamepad_t *clien
         memcpy(hdr + COPLAY_FRAME_HDR_BYTES, surface->palette, COPLAY_PALETTE_BYTES);
 
     const uint8_t *src = (const uint8_t *)surface->data + surface->offset;
+
+    if (host_tx_ready) {
+        int idx;
+        if (xQueueReceive(host_tx_free, &idx, 0) != pdTRUE)
+            return; // client is behind; drop this frame instead of blocking
+
+        memcpy(host_tx_hdr[idx], hdr, sizeof(hdr));
+        uint8_t *dst = host_tx_buf[idx];
+        if (surface->stride != w * bpp || surface->offset != 0) {
+            for (int y = 0; y < h; y++)
+                memcpy(dst + (size_t)y * w * bpp, src + (size_t)y * surface->stride, w * bpp);
+        } else {
+            memcpy(dst, src, payload_size);
+        }
+
+        coplay_tx_req_t req = {.idx = idx, .payload_size = payload_size};
+        if (xQueueSend(host_tx_queue, &req, 0) != pdTRUE)
+            xQueueSend(host_tx_free, &idx, 0);
+        return;
+    }
+
     const uint8_t *payload = src;
 
     if (surface->stride != w * bpp || surface->offset != 0) {
+        if (!host_frame_buf)
+            return;
         uint8_t *dst = host_frame_buf;
         for (int y = 0; y < h; y++)
             memcpy(dst + (size_t)y * w * bpp, src + (size_t)y * surface->stride, w * bpp);
@@ -383,6 +489,14 @@ void rg_coplay_host_deinit(void)
 
     coplay_connected = false;
     coplay_initialized = false;
+
+    if (host_tx_task) { vTaskDelete(host_tx_task); host_tx_task = NULL; }
+    if (host_tx_queue) { vQueueDelete(host_tx_queue); host_tx_queue = NULL; }
+    if (host_tx_free) { vQueueDelete(host_tx_free); host_tx_free = NULL; }
+    for (int i = 0; i < COPLAY_TX_DEPTH; i++) {
+        if (host_tx_buf[i]) { free(host_tx_buf[i]); host_tx_buf[i] = NULL; }
+    }
+    host_tx_ready = false;
 
     if (spi_host_handle) {
         spi_bus_remove_device(spi_host_handle);

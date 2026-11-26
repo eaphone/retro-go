@@ -224,6 +224,44 @@ static void retro_loop(void)
 
     if (!gui_get_current_tab())
         gui.selected_tab = 0;
+
+    // Never boot straight into an auto-trigger tab (CoPlay/aiAgent). On the
+    // return from aiAgent the saved tab is the aiAgent tab; without this the
+    // launcher would immediately request aiAgent again and loop.
+    if (gui.selected_tab >= 0 && gui.selected_tab < (int)gui.tabs_count &&
+        gui.tabs[gui.selected_tab]->auto_trigger)
+    {
+        int preferred = -1;
+        int count = (int)gui.tabs_count;
+        for (int i = 1; i <= count; ++i)
+        {
+            int idx = (gui.selected_tab - i + count) % count;
+            if (!gui.tabs[idx]->auto_trigger && gui.tabs[idx]->enabled)
+            {
+                preferred = idx;
+                break;
+            }
+        }
+        if (preferred < 0)
+        {
+            for (int i = 1; i <= count; ++i)
+            {
+                int idx = (gui.selected_tab + i) % count;
+                if (!gui.tabs[idx]->auto_trigger && gui.tabs[idx]->enabled)
+                {
+                    preferred = idx;
+                    break;
+                }
+            }
+        }
+        if (preferred >= 0)
+        {
+            gui.selected_tab = preferred;
+            rg_settings_set_number(NS_APP, "SelectedTab", preferred);
+            rg_settings_commit();
+        }
+    }
+
     tab = gui_set_current_tab(gui.selected_tab);
 
     while (true)

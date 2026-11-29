@@ -2162,7 +2162,8 @@ void rg_gui_about_menu(void)
                 const struct tm *tm = localtime(&now);
                 if (tm)
                     strftime(timestamp, sizeof(timestamp), "%Y%m%dT%H%M%S", tm);
-                snprintf(filename, sizeof(filename), RG_STORAGE_ROOT "/screenshot_%s.png", timestamp);
+                rg_storage_mkdir(RG_STORAGE_ROOT "/snapshot");
+                snprintf(filename, sizeof(filename), RG_STORAGE_ROOT "/snapshot/screenshot_%s.png", timestamp);
                 if (rg_emu_screenshot(filename, 0, 0))
                     rg_gui_alert(_("Screenshot saved"), filename);
                 else

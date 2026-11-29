@@ -338,7 +338,7 @@ static void retro_loop(void)
             {
                 gui_event(TAB_LEAVE, tab);
                 tab = gui_set_current_tab(gui.selected_tab + change_tab);
-                for (int tabs = gui.tabs_count; !tab->enabled && --tabs > 0;)
+                for (int tabs = gui.tabs_count; (!tab->enabled || (gui.browse && tab->auto_trigger)) && --tabs > 0;)
                     tab = gui_set_current_tab(gui.selected_tab + change_tab);
                 change_tab = 0;
             }

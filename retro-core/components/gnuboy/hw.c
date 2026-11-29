@@ -5,6 +5,7 @@
 #include "cpu.h"
 #include "hw.h"
 #include "lcd.h"
+#include "gb_link.h"
 
 gb_cart_t cart;
 gb_t GB;
@@ -541,7 +542,7 @@ void gb_hw_write(unsigned a, byte b)
 				REG(r) = b;
 				break;
 			case RI_SC:
-				if ((b & 0x81) == 0x81)
+				if ((b & 0x80) && (rg_gblink_active() || (b & 0x01)))
 					hw.serial = 1952; // 8 * 122us;
 				else
 					hw.serial = 0;

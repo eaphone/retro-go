@@ -3,6 +3,7 @@
 #include "lcd.h"
 #include "cpu.h"
 #include "sound.h"
+#include "gb_link.h"
 
 // For cycle accurate emulation this needs to be 1
 // Anything above 10 have diminishing returns
@@ -207,7 +208,7 @@ static inline void serial_advance(int cycles)
 		GB.serial -= cycles << 1;
 		if (GB.serial <= 0)
 		{
-			R_SB = 0xFF;
+			R_SB = rg_gblink_exchange(R_SB);
 			R_SC &= 0x7f;
 			GB.serial = 0;
 			gb_hw_interrupt(IF_SERIAL, 1);

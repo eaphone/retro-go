@@ -1,10 +1,12 @@
 #include <stdlib.h>
 #include <string.h>
+#include <rg_system.h>
 #include "gnuboy.h"
 #include "hw.h"
 #include "cpu.h"
 #include "sound.h"
 #include "lcd.h"
+#include "gb_link.h"
 
 #define hw GB
 
@@ -28,6 +30,8 @@ int gnuboy_init(int samplerate, gb_audio_fmt_t audio_fmt, gb_video_fmt_t video_f
 	};
 	if (!gb_hw_init())
 		return -1;
+	rg_gblink_set_role(rg_settings_get_number(NS_APP, "GBLinkRole", 0));
+	rg_gblink_init();
 	return 0;
 }
 

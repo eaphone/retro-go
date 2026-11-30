@@ -50,6 +50,7 @@
 #define COPLAY_FRAME_HDR_TOTAL      (COPLAY_FRAME_HDR_BYTES + COPLAY_PALETTE_BYTES)
 #define COPLAY_MAGIC0               'C'
 #define COPLAY_MAGIC1               'P'
+#define COPLAY_INPUT_MAGIC          0xA5
 
 #define HS_IDLE                     0
 #define HS_ACTIVE                   1
@@ -351,7 +352,11 @@ static void coplay_tx_task(void *arg)
                 .rx_buffer = rx,
             };
             if (spi_device_transmit(spi_host_handle, &ht) == ESP_OK) {
-                client_input_shared = (uint16_t)(rx[0] | ((uint16_t)rx[1] << 8));
+                // Only accept the client input if it queued a real header
+                // transaction; otherwise the slave returns zeros and a held
+                // button would be dropped for one frame (P2 moves slower).
+                if (rx[2] == COPLAY_INPUT_MAGIC)
+                    client_input_shared = (uint16_t)(rx[0] | ((uint16_t)rx[1] << 8));
                 rg_task_delay(2);
                 send_frame_payload(host_tx_buf[req.idx], req.payload_size);
             } else {
@@ -448,7 +453,7 @@ void rg_coplay_send_surface(const rg_surface_t *surface, coplay_gamepad_t *clien
         return;
     }
 
-    if (client_input)
+    if (client_input && rx[2] == COPLAY_INPUT_MAGIC)
         *client_input = (coplay_gamepad_t)(rx[0] | ((uint16_t)rx[1] << 8));
 
     // Let the client queue its first chunk transactions before we stream them.
@@ -622,6 +627,7 @@ bool rg_coplay_recv_frame(uint16_t *frame_buffer, int max_size,
     uint8_t tx[COPLAY_FRAME_HDR_TOTAL] = {0};
     tx[0] = (uint8_t)(client_pending_input & 0xFF);
     tx[1] = (uint8_t)((client_pending_input >> 8) & 0xFF);
+    tx[2] = COPLAY_INPUT_MAGIC;
 
     // Wait for a valid frame header. If we were armed while the host was still
     // sending a chunk we may capture chunk bytes; try again until the next

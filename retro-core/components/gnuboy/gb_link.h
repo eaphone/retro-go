@@ -21,5 +21,6 @@
 void rg_gblink_set_role(int role);
 int rg_gblink_get_role(void);
 bool rg_gblink_active(void);
+void rg_gblink_start_auto(void);
 void rg_gblink_init(void);
 uint8_t rg_gblink_exchange(uint8_t out);

@@ -1,19 +1,17 @@
 /*
  * Minimal GB/GBC link-cable transport over the rg_net SPI pins.
  *
- * Runtime role version: one firmware contains both host and client paths.
- * The role is selected in the core options (CoPlay Link = Off/Host/Client)
- * and stored in NVS as GBLinkRole.
+ * Roles are negotiated automatically. At game start both machines try to be
+ * host or client with a random choice once per second. If one is host and the
+ * other is client, a one-frame handshake succeeds and both keep that role.
+ * No option needs to be selected beforehand.
+ *
+ * Data frame (one per GB serial byte):
+ *   bit 0: 1 from the client (ready), ignored by the host
+ *   bits 1..8: the 8 data bits, LSB first
  *
  * CoPlay's HS line is host -> client only on the control-board cable, so it
- * is not used. Instead the client uses MISO as a ready level and both sides
- * exchange one 9-bit frame per GB serial byte:
- *
- *   bit 0: always 1 from the client (ready), ignored by the host
- *   bits 1..8: the 8 data bits, LSB first (Game Boy link order)
- *
- * The host waits for MISO to go high before clocking, so there is exactly one
- * frame per GB transfer and no extra poll byte to get out of alignment.
+ * is not used; the client uses MISO as the ready level.
  */
 
 #include "gb_link.h"
@@ -22,6 +20,9 @@
 #include <driver/gpio.h>
 #include <esp_timer.h>
 #include <esp_rom_sys.h>
+#include <esp_random.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <soc/soc_caps.h>
 
 #if SOC_USB_SERIAL_JTAG_SUPPORTED
@@ -33,10 +34,13 @@
 #define GB_LINK_MISO  RG_NET_MISO
 
 #ifndef GB_LINK_TIMEOUT_US
-#define GB_LINK_TIMEOUT_US 500000
+#define GB_LINK_TIMEOUT_US 900000
 #endif
 
-static int s_role = GB_LINK_OFF;
+#define GB_LINK_NEGOTIATE_HOST  0x5A
+#define GB_LINK_NEGOTIATE_CLIENT 0xA5
+
+static volatile int s_role = GB_LINK_OFF;
 static bool s_initialized = false;
 static bool s_last_miso_high = false;
 
@@ -54,7 +58,7 @@ int rg_gblink_get_role(void)
 
 bool rg_gblink_active(void)
 {
-    return s_role != GB_LINK_OFF;
+    return s_initialized && s_role != GB_LINK_OFF;
 }
 
 static bool wait_level(int pin, int level, int timeout_us)
@@ -69,16 +73,64 @@ static bool wait_level(int pin, int level, int timeout_us)
     return true;
 }
 
+static void pins_release(void)
+{
+    gpio_set_direction(GB_LINK_SCK, GPIO_MODE_INPUT);
+    gpio_set_direction(GB_LINK_MOSI, GPIO_MODE_INPUT);
+    gpio_set_direction(GB_LINK_MISO, GPIO_MODE_INPUT);
+}
+
+static void pins_host(void)
+{
+    gpio_reset_pin(GB_LINK_SCK);
+    gpio_reset_pin(GB_LINK_MOSI);
+    gpio_reset_pin(GB_LINK_MISO);
+
+    gpio_config_t out = {
+        .pin_bit_mask = (1ULL << GB_LINK_SCK) | (1ULL << GB_LINK_MOSI),
+        .mode = GPIO_MODE_OUTPUT,
+    };
+    gpio_config_t in = {
+        .pin_bit_mask = (1ULL << GB_LINK_MISO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_ENABLE,
+    };
+    gpio_config(&out);
+    gpio_config(&in);
+    gpio_set_level(GB_LINK_SCK, 0);
+    gpio_set_level(GB_LINK_MOSI, 0);
+}
+
+static void pins_client(void)
+{
+    gpio_reset_pin(GB_LINK_SCK);
+    gpio_reset_pin(GB_LINK_MOSI);
+    gpio_reset_pin(GB_LINK_MISO);
+
+    gpio_config_t out = {
+        .pin_bit_mask = (1ULL << GB_LINK_MISO),
+        .mode = GPIO_MODE_OUTPUT,
+    };
+    gpio_config_t in = {
+        .pin_bit_mask = (1ULL << GB_LINK_SCK) | (1ULL << GB_LINK_MOSI),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_ENABLE,
+    };
+    gpio_config(&out);
+    gpio_config(&in);
+    gpio_set_level(GB_LINK_MISO, 0);
+}
+
 static bool master_frame(uint8_t out, uint8_t *in)
 {
     // If the previous frame ended with a 1, MISO is still high until the
     // client releases it. Wait briefly so that last data bit is not mistaken
-    // for the next frame's ready marker. If it is already high because the
-    // client is already waiting for the next byte, the timeout is harmless.
+    // for the next frame's ready marker.
     if (s_last_miso_high)
         wait_level(GB_LINK_MISO, 0, 200);
 
-    // Wait for the client to raise MISO (ready for the next transfer).
     if (!wait_level(GB_LINK_MISO, 1, GB_LINK_TIMEOUT_US))
         return false;
 
@@ -96,15 +148,12 @@ static bool master_frame(uint8_t out, uint8_t *in)
     }
 
     s_last_miso_high = (bits & (1u << 8)) != 0;
-
-    // bit 0 is the ready marker, bits 1..8 are the data byte.
     *in = (uint8_t)(bits >> 1);
     return (bits & 1) != 0;
 }
 
 static bool slave_frame(uint8_t out, uint8_t *in)
 {
-    // MISO high means ready. The host waits for this before its first clock.
     gpio_set_level(GB_LINK_MISO, 1);
 
     uint16_t bits = 0;
@@ -134,14 +183,66 @@ static bool slave_frame(uint8_t out, uint8_t *in)
     return true;
 }
 
+static void auto_task(void *arg)
+{
+    (void)arg;
+
+    for (;;)
+    {
+        if (s_role != GB_LINK_OFF)
+            break;
+
+        uint8_t reply = 0;
+        bool ok = false;
+
+        if (esp_random() & 1)
+        {
+            pins_host();
+            ok = master_frame(GB_LINK_NEGOTIATE_HOST, &reply) &&
+                 reply == GB_LINK_NEGOTIATE_CLIENT;
+            if (ok)
+            {
+                s_role = GB_LINK_MASTER;
+                rg_gblink_init();
+                break;
+            }
+        }
+        else
+        {
+            pins_client();
+            ok = slave_frame(GB_LINK_NEGOTIATE_CLIENT, &reply) &&
+                 reply == GB_LINK_NEGOTIATE_HOST;
+            if (ok)
+            {
+                s_role = GB_LINK_SLAVE;
+                rg_gblink_init();
+                break;
+            }
+        }
+
+        pins_release();
+        vTaskDelay(pdMS_TO_TICKS(100)); // one attempt per second (900ms + 100ms)
+    }
+
+    vTaskDelete(NULL);
+}
+
+void rg_gblink_start_auto(void)
+{
+    if (s_role != GB_LINK_OFF || s_initialized)
+        return;
+    xTaskCreatePinnedToCore(auto_task, "gb_link_auto", 4096, NULL, 1, NULL, 0);
+}
+
 void rg_gblink_init(void)
 {
     if (s_initialized)
         return;
-    s_initialized = true;
 
     if (s_role == GB_LINK_OFF)
         return;
+
+    s_initialized = true;
 
 #if SOC_USB_SERIAL_JTAG_SUPPORTED
     /* GPIO19/20 are the USB D-/D+ pads; release them for the link. */
@@ -150,43 +251,10 @@ void rg_gblink_init(void)
     usb_serial_jtag_ll_phy_enable_pull_override(&no_pulls);
 #endif
 
-    gpio_reset_pin(GB_LINK_SCK);
-    gpio_reset_pin(GB_LINK_MOSI);
-    gpio_reset_pin(GB_LINK_MISO);
-
     if (s_role == GB_LINK_MASTER)
-    {
-        gpio_config_t out = {
-            .pin_bit_mask = (1ULL << GB_LINK_SCK) | (1ULL << GB_LINK_MOSI),
-            .mode = GPIO_MODE_OUTPUT,
-        };
-        gpio_config_t in = {
-            .pin_bit_mask = (1ULL << GB_LINK_MISO),
-            .mode = GPIO_MODE_INPUT,
-            .pull_up_en = GPIO_PULLUP_DISABLE,
-            .pull_down_en = GPIO_PULLDOWN_ENABLE,
-        };
-        gpio_config(&out);
-        gpio_config(&in);
-        gpio_set_level(GB_LINK_SCK, 0);
-        gpio_set_level(GB_LINK_MOSI, 0);
-    }
+        pins_host();
     else
-    {
-        gpio_config_t out = {
-            .pin_bit_mask = (1ULL << GB_LINK_MISO),
-            .mode = GPIO_MODE_OUTPUT,
-        };
-        gpio_config_t in = {
-            .pin_bit_mask = (1ULL << GB_LINK_SCK) | (1ULL << GB_LINK_MOSI),
-            .mode = GPIO_MODE_INPUT,
-            .pull_up_en = GPIO_PULLUP_DISABLE,
-            .pull_down_en = GPIO_PULLDOWN_ENABLE,
-        };
-        gpio_config(&out);
-        gpio_config(&in);
-        gpio_set_level(GB_LINK_MISO, 0);
-    }
+        pins_client();
 
     RG_LOGI("GB link: role=%s pins SCK=%d MOSI=%d MISO=%d",
             s_role == GB_LINK_MASTER ? "host/master" : "client/slave",
@@ -195,9 +263,6 @@ void rg_gblink_init(void)
 
 uint8_t rg_gblink_exchange(uint8_t out)
 {
-    if (!s_initialized)
-        rg_gblink_init();
-
     if (!rg_gblink_active())
         return 0xFF;
 

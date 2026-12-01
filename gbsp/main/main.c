@@ -125,32 +125,9 @@ static rg_gui_event_t sound_toggle_cb(rg_gui_option_t *option, rg_gui_event_t ev
     return RG_DIALOG_VOID;
 }
 
-static rg_gui_event_t coplay_link_cb(rg_gui_option_t *option, rg_gui_event_t event)
-{
-    static const char *names[] = {"Off", "Host", "Client"};
-    int role = rg_settings_get_number(NS_APP, "GBLinkRole", 0);
-    if (role < 0 || role > 2)
-        role = 0;
-
-    if (event == RG_DIALOG_PREV)
-        role = (role + 2) % 3;
-    else if (event == RG_DIALOG_NEXT || event == RG_DIALOG_ENTER)
-        role = (role + 1) % 3;
-
-    if (event == RG_DIALOG_PREV || event == RG_DIALOG_NEXT || event == RG_DIALOG_ENTER)
-    {
-        rg_settings_set_number(NS_APP, "GBLinkRole", role);
-        rg_settings_commit();
-    }
-
-    strcpy(option->value, names[role]);
-    return RG_DIALOG_VOID;
-}
-
 static void options_handler(rg_gui_option_t *dest)
 {
     *dest++ = (rg_gui_option_t){0, _("Audio enable"), "-", RG_DIALOG_FLAG_NORMAL, &sound_toggle_cb};
-    *dest++ = (rg_gui_option_t){0, _("CoPlay Link"), "-", RG_DIALOG_FLAG_NORMAL, &coplay_link_cb};
     *dest++ = (rg_gui_option_t)RG_DIALOG_END;
 }
 

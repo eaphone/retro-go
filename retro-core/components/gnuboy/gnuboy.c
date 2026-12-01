@@ -30,8 +30,7 @@ int gnuboy_init(int samplerate, gb_audio_fmt_t audio_fmt, gb_video_fmt_t video_f
 	};
 	if (!gb_hw_init())
 		return -1;
-	rg_gblink_set_role(rg_settings_get_number(NS_APP, "GBLinkRole", 0));
-	rg_gblink_init();
+	rg_gblink_start_auto();
 	return 0;
 }
 

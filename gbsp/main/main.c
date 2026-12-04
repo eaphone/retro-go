@@ -10,6 +10,8 @@
 #include "../components/gbsp-libretro/gba_memory.h"
 #include "../components/gbsp-libretro/gba_cc_lut.h"
 #include "../components/gbsp-libretro/input.h"
+#include "../components/gbsp-libretro/serial.h"
+#include "../components/gbsp-libretro/gba_link.h"
 
 #define AUDIO_SAMPLE_RATE (GBA_SOUND_FREQUENCY)
 #define AUDIO_BUFFER_LENGTH (AUDIO_SAMPLE_RATE / 60 + 1)
@@ -178,9 +180,29 @@ void app_main(void)
 
     printf("gbsp: calling load_gamepak romPath=%s\n", app->romPath ?: "(null)");
     memset(gamepak_backup, 0xff, sizeof(gamepak_backup));
-    if (load_gamepak(NULL, app->romPath, FEAT_DISABLE, FEAT_DISABLE, SERIAL_MODE_DISABLED) != 0)
+    if (load_gamepak(NULL, app->romPath, FEAT_DISABLE, FEAT_DISABLE, SERIAL_MODE_LINK) != 0)
     {
         RG_PANIC("Could not load the game file.");
+    }
+
+    rg_gblink_start_auto();
+
+    // Give the auto role negotiation a chance to finish before the game
+    // configures its SIO port, otherwise both sides may read ID 0.
+    for (int i = 0; i < 50 && !rg_gblink_active(); i++)
+        rg_task_delay(100);
+
+    if (rg_gblink_active())
+    {
+        rg_gui_draw_message(rg_gblink_get_role() == GB_LINK_MASTER
+                                ? "GBA Link: HOST"
+                                : "GBA Link: CLIENT");
+        rg_task_delay(2000);
+    }
+    else
+    {
+        rg_gui_draw_message("GBA Link: OFF");
+        rg_task_delay(800);
     }
 
     RG_LOGI("reset_gba");

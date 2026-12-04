@@ -21,12 +21,14 @@
 #define SERIAL_MODE_RFU           1  // Wifi Adapter
 #define SERIAL_MODE_GBP           2  // Connected to the GB Player
 #define SERIAL_MODE_AUTO          3  // Choose best fit automatically
+#define SERIAL_MODE_LINK          4  // Local multiplayer link cable over rg_net
 
 extern int serial_mode;
 
 // Register writes
 cpu_alert_type write_siocnt(u16 value);
 cpu_alert_type write_rcnt(u16 value);
+cpu_alert_type write_siomlt_send(u16 value);
 
 // Serial IRQ interface
 u32 serial_next_event();

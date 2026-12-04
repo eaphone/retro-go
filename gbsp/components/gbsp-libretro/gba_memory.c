@@ -940,6 +940,9 @@ cpu_alert_type function_cc write_io_register16(u32 address, u32 value)
     case REG_SIOCNT:
       return write_siocnt(value);
 
+    case REG_SIOMLT_SEND:
+      return write_siomlt_send(value);
+
     case REG_RCNT:
       return write_rcnt(value);
 

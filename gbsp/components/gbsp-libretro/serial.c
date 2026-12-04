@@ -18,10 +18,13 @@
  */
 
 #include "common.h"
+#include "gba_link.h"
+#include <rg_system.h>
 
 int serial_mode = SERIAL_MODE_AUTO;
 
 static u32 serial_irq_cycles = 0;
+static bool s_slave_send_ready = false;
 
 // Timings are very aproximate, hopefully they are good enough.
 #define CLOCK_CYC_256KHZ_8BIT        524    // CLOCK / 256KHz * 8
@@ -71,9 +74,88 @@ cpu_alert_type write_rcnt(u16 value) {
   return CPU_ALERT_NONE;
 }
 
+static void gba_link_fill_multi(u16 out) {
+  if (!rg_gblink_active())
+    return;
+
+  static bool shown = false;
+  if (!shown) {
+    shown = true;
+    rg_gui_draw_message("GBA SIO: exchange");
+    rg_task_delay(3000);
+  }
+
+  u16 in = gba_link_exchange16(out);
+  bool master = gba_link_is_master();
+
+  write_ioreg(REG_SIOMULTI0, master ? out : in);
+  write_ioreg(REG_SIOMULTI1, master ? in : out);
+  write_ioreg(REG_SIOMULTI2, 0xFFFF);
+  write_ioreg(REG_SIOMULTI3, 0xFFFF);
+}
+
+cpu_alert_type write_siomlt_send(u16 value) {
+  write_ioreg(REG_SIOMLT_SEND, value);
+
+  if (serial_mode == SERIAL_MODE_LINK && rg_gblink_active() &&
+      !gba_link_is_master() &&
+      get_serial_mode(read_ioreg(REG_SIOCNT), read_ioreg(REG_RCNT)) == SERIAL_MODE_MULTI) {
+    // Do not block the game here. The child is always ready on the wire; the
+    // exchange happens just before the CPU can run again, matching the master.
+    s_slave_send_ready = true;
+  }
+
+  return CPU_ALERT_NONE;
+}
+
 cpu_alert_type write_siocnt(u16 value) {
   u16 oldval = read_ioreg(REG_SIOCNT);
   u16 newval = (value & 0x7F8B) | (oldval & 0x0004);
+
+  if (serial_mode == SERIAL_MODE_LINK &&
+      get_serial_mode(newval, read_ioreg(REG_RCNT)) == SERIAL_MODE_MULTI &&
+      rg_gblink_active()) {
+    bool master = gba_link_is_master();
+
+    static bool shown = false;
+    if (!shown) {
+      shown = true;
+      rg_gui_draw_message("GBA SIO: MULTI");
+      rg_task_delay(3000);
+    }
+
+    // Multiplayer mode, ready, and the role-assigned player ID.
+    newval |= 0x2000;
+    newval &= ~0x1000;
+    newval |= 0x0008;
+    if (master) {
+      newval &= ~0x0004;
+      newval &= ~0x0030;
+    } else {
+      newval |= 0x0004;
+      newval = (newval & ~0x0030) | 0x0010;
+    }
+
+    if (!serial_irq_cycles) {
+      if (master && (newval & 0x0080)) {
+        // Master: the game set Start; exchange now.
+        gba_link_fill_multi(read_ioreg(REG_SIOMLT_SEND));
+        newval &= ~0x0080;
+        serial_irq_cycles = CLOCK_CYC_2MHZ_8BIT;
+      }
+    }
+  }
+  else if (serial_mode == SERIAL_MODE_LINK && rg_gblink_active()) {
+    static bool shown = false;
+    if (!shown) {
+      shown = true;
+      int mode = get_serial_mode(newval, read_ioreg(REG_RCNT));
+      rg_gui_draw_message(mode == SERIAL_MODE_NORMAL ? "GBA SIO: NORMAL" :
+                          mode == SERIAL_MODE_UART   ? "GBA SIO: UART" :
+                                                       "GBA SIO: OTHER");
+      rg_task_delay(3000);
+    }
+  }
 
   switch (get_serial_mode(newval, read_ioreg(REG_RCNT))) {
   case SERIAL_MODE_NORMAL:
@@ -150,9 +232,9 @@ bool update_serial(unsigned cycles) {
   };
 
   if (serial_irq_cycles) {
-    if (serial_irq_cycles > cycles)
+    if (serial_irq_cycles > cycles) {
       serial_irq_cycles -= cycles;
-    else {
+    } else {
       // Event happening now!
       serial_irq_cycles = 0;
       // Clear the send bit, signal data is ready.
@@ -161,6 +243,16 @@ bool update_serial(unsigned cycles) {
       // Return if IRQs are enabled.
       return read_ioreg(REG_SIOCNT) & 0x4000;
     }
+  }
+
+  if (serial_mode == SERIAL_MODE_LINK && rg_gblink_active() &&
+      !gba_link_is_master() &&
+      get_serial_mode(read_ioreg(REG_SIOCNT), read_ioreg(REG_RCNT)) == SERIAL_MODE_MULTI &&
+      s_slave_send_ready && !serial_irq_cycles) {
+    s_slave_send_ready = false;
+    gba_link_fill_multi(read_ioreg(REG_SIOMLT_SEND));
+    write_ioreg(REG_SIOCNT, (read_ioreg(REG_SIOCNT) & ~0x80) | 0x04);
+    serial_irq_cycles = CLOCK_CYC_2MHZ_8BIT;
   }
 
   return false;

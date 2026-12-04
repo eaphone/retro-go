@@ -36,6 +36,9 @@ typedef struct retro_app_s
         char saves[RG_PATH_MAX];
         char roms[RG_PATH_MAX];
     } paths;
+    // Optional second folder to index alongside paths.roms (for example the
+    // camera folder for the video player). Empty when unused.
+    char extra_roms[RG_PATH_MAX];
     size_t crc_offset;
     retro_file_t *files;
     size_t files_capacity;
@@ -43,6 +46,7 @@ typedef struct retro_app_s
     rg_bucket_t *filenames;
     bool scan_recursive;
     bool use_crc_covers;
+    bool direct_launch; // Selecting a file starts it immediately (media apps)
     bool initialized;
     bool available;
 } retro_app_t;

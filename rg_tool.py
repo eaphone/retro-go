@@ -29,6 +29,7 @@ PROJECT_APPS = {
   'gbsp':         [0, 16, 1048576],
   'tiny386-go':   [0, 16, 2031616],
   'jysdl-go':     [0, 16, 2097152],
+  'video-player': [0, 16, 1572864],
 }
 # PROJECT_APPS = {}
 # for t in glob.glob("*/CMakeLists.txt"):

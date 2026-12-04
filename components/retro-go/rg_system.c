@@ -1054,19 +1054,8 @@ void rg_system_log(int level, const char *context, const char *format, ...)
     va_end(va);
 }
 
-bool rg_system_save_trace(const char *filename, bool panic_trace)
+static void rg_system_write_trace(FILE *fp, bool panic_trace)
 {
-    if (!filename)
-        filename = RG_STORAGE_ROOT "/trace.txt";
-
-    RG_LOGI("Saving debug trace to '%s'...\n", filename);
-    FILE *fp = fopen(filename, "w");
-    if (!fp)
-    {
-        RG_LOGE("Open file '%s' failed, can't save trace!", filename);
-        return false;
-    }
-
     rg_stats_t *stats = panic_trace ? &panicTrace.statistics : &statistics;
     fprintf(fp, "Application: %s (%s)\n", app.name, app.configNs);
     fprintf(fp, "Version: %s\n", app.version);
@@ -1092,6 +1081,22 @@ bool rg_system_save_trace(const char *filename, bool panic_trace)
             fputc(panicTrace.console[index], fp);
     }
     fputs("\n\nEnd of trace\n\n", fp);
+}
+
+bool rg_system_save_trace(const char *filename, bool panic_trace)
+{
+    if (!filename)
+        filename = RG_STORAGE_ROOT "/trace.txt";
+
+    RG_LOGI("Saving debug trace to '%s'...\n", filename);
+    FILE *fp = fopen(filename, "w");
+    if (!fp)
+    {
+        RG_LOGE("Open file '%s' failed, can't save trace!", filename);
+        return false;
+    }
+
+    rg_system_write_trace(fp, panic_trace);
     fclose(fp);
 
     return true;

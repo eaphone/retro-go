@@ -12,6 +12,8 @@
 #include "esp_audio_simple_dec.h"
 #include "esp_mp3_dec.h"
 #include "jpeg_decoder.h"
+#include "media_player.h"
+#include "player_gui.h"
 
 #define AUDIO_SUBMIT_FRAMES 256
 #define AUDIO_PREBUFFER_MS 250
@@ -20,10 +22,6 @@
 #define PLAYER_CONTROLS_TIMEOUT_US 3000000LL
 #define PLAYER_TOAST_TIMEOUT_US 1200000LL
 #define PLAYER_SEEK_SECONDS 10U
-
-#define PLAYER_COLOR_PANEL 0x0862
-#define PLAYER_COLOR_TRACK 0x52AB
-#define PLAYER_COLOR_ACCENT 0xFB20
 
 static rg_app_t *app;
 static rg_surface_t *updates[2];
@@ -492,72 +490,6 @@ static bool start_audio_task(audio_playback_t *playback, avi_player_t *player,
     return true;
 }
 
-static void fill_rect(rg_surface_t *surface, int x, int y, int width, int height,
-                      rg_color_t color)
-{
-    if (!surface || !surface->data || width <= 0 || height <= 0) return;
-    if (x < 0) {
-        width += x;
-        x = 0;
-    }
-    if (y < 0) {
-        height += y;
-        y = 0;
-    }
-    if (x + width > surface->width) width = surface->width - x;
-    if (y + height > surface->height) height = surface->height - y;
-    if (width <= 0 || height <= 0) return;
-
-    uint16_t pixel = (uint16_t)color;
-    if (surface->format == RG_PIXEL_565_BE) pixel = (pixel << 8) | (pixel >> 8);
-    for (int row = 0; row < height; ++row) {
-        uint16_t *dst = (uint16_t *)((uint8_t *)surface->data + surface->offset +
-                                     (y + row) * surface->stride) + x;
-        for (int column = 0; column < width; ++column) dst[column] = pixel;
-    }
-}
-
-static void draw_play_icon(rg_surface_t *surface, int center_x, int center_y, bool paused)
-{
-    const int box_size = 34;
-    fill_rect(surface, center_x - box_size / 2, center_y - box_size / 2,
-              box_size, box_size, PLAYER_COLOR_ACCENT);
-
-    if (paused) {
-        for (int row = -9; row <= 9; ++row) {
-            int icon_width = 10 - abs(row);
-            fill_rect(surface, center_x - 5, center_y + row, icon_width, 1, C_WHITE);
-        }
-    } else {
-        fill_rect(surface, center_x - 6, center_y - 9, 5, 19, C_WHITE);
-        fill_rect(surface, center_x + 2, center_y - 9, 5, 19, C_WHITE);
-    }
-}
-
-static void format_player_time(char *buffer, size_t size, uint64_t seconds)
-{
-    uint64_t hours = seconds / 3600U;
-    uint64_t minutes = (seconds / 60U) % 60U;
-    uint64_t secs = seconds % 60U;
-    if (hours) {
-        snprintf(buffer, size, "%02llu:%02llu:%02llu",
-                 (unsigned long long)hours, (unsigned long long)minutes,
-                 (unsigned long long)secs);
-    } else {
-        snprintf(buffer, size, "%02llu:%02llu", (unsigned long long)minutes,
-                 (unsigned long long)secs);
-    }
-}
-
-static const char *player_filename(const char *path)
-{
-    const char *slash = strrchr(path, '/');
-    const char *backslash = strrchr(path, '\\');
-    const char *name = slash;
-    if (backslash && (!name || backslash > name)) name = backslash;
-    return name ? name + 1 : path;
-}
-
 static void draw_player_ui(rg_surface_t *surface, const char *filepath,
                            uint32_t frame, uint32_t total_frames,
                            uint32_t frame_time, const player_ui_t *ui)
@@ -573,24 +505,24 @@ static void draw_player_ui(rg_surface_t *surface, const char *filepath,
         ? (uint32_t)(((uint64_t)track_width * frame) / total_frames) : 0;
     if (progress_width > (uint32_t)track_width) progress_width = track_width;
 
-    fill_rect(surface, 0, 0, width, 28, PLAYER_COLOR_PANEL);
-    fill_rect(surface, 0, panel_y, width, panel_height, PLAYER_COLOR_PANEL);
-    fill_rect(surface, track_x, track_y, track_width, 4, PLAYER_COLOR_TRACK);
+    player_fill_rect(surface, 0, 0, width, 28, PLAYER_COLOR_PANEL);
+    player_fill_rect(surface, 0, panel_y, width, panel_height, PLAYER_COLOR_PANEL);
+    player_fill_rect(surface, track_x, track_y, track_width, 4, PLAYER_COLOR_TRACK);
     if (progress_width) {
-        fill_rect(surface, track_x, track_y, progress_width, 4, PLAYER_COLOR_ACCENT);
+        player_fill_rect(surface, track_x, track_y, progress_width, 4, PLAYER_COLOR_ACCENT);
     }
-    fill_rect(surface, track_x + (int)progress_width - 2, track_y - 2, 5, 8,
+    player_fill_rect(surface, track_x + (int)progress_width - 2, track_y - 2, 5, 8,
               PLAYER_COLOR_ACCENT);
 
-    draw_play_icon(surface, width / 2, height / 2, ui->paused);
+    player_draw_play_icon(surface, width / 2, height / 2, ui->paused);
 
     uint64_t elapsed_seconds = ((uint64_t)frame * frame_time) / 1000000ULL;
     uint64_t total_seconds = ((uint64_t)total_frames * frame_time) / 1000000ULL;
     char elapsed[32];
     char duration[32];
     char time_text[72];
-    format_player_time(elapsed, sizeof(elapsed), elapsed_seconds);
-    format_player_time(duration, sizeof(duration), total_seconds);
+    player_format_time(elapsed, sizeof(elapsed), elapsed_seconds);
+    player_format_time(duration, sizeof(duration), total_seconds);
     snprintf(time_text, sizeof(time_text), "%s / %s", elapsed, duration);
 
     rg_gui_set_surface(surface);
@@ -602,29 +534,56 @@ static void draw_player_ui(rg_surface_t *surface, const char *filepath,
                      "A Play  </> Seek  ^/v Vol  B Back", C_LIGHT_GRAY,
                      PLAYER_COLOR_PANEL, RG_TEXT_ALIGN_CENTER);
 
-    if (ui->toast[0] && rg_system_timer() < ui->toast_hide_at) {
-        rg_rect_t text_rect = TEXT_RECT(ui->toast, width - 24);
-        int toast_width = text_rect.width + 12;
-        int toast_x = (width - toast_width) / 2;
-        int toast_y = panel_y - 27;
-        fill_rect(surface, toast_x, toast_y, toast_width, 21, PLAYER_COLOR_PANEL);
-        rg_gui_draw_text(toast_x + 6, toast_y + 3, text_rect.width, ui->toast,
-                         C_WHITE, PLAYER_COLOR_PANEL, RG_TEXT_ALIGN_CENTER);
-    }
+    if (ui->toast[0] && rg_system_timer() < ui->toast_hide_at)
+        player_draw_toast(surface, panel_y, ui->toast);
     rg_gui_set_surface(NULL);
 }
 
 static void compose_video_frame(rg_surface_t *surface, const uint16_t *frame_buffer,
-                                const avi_info_t *info, int dst_x, int dst_y,
-                                int copy_width, int copy_height)
+                                int source_width, int source_height)
 {
     memset(surface->data, 0, surface->width * surface->height * sizeof(uint16_t));
+    if (source_width <= 0 || source_height <= 0)
+        return;
+
+    // Fill the screen while preserving the frame's aspect ratio. Small camera
+    // frames (e.g. 160x120) are upscaled instead of being shown tiny in the
+    // middle of the display.
+    int dst_w = surface->width;
+    int dst_h = surface->height;
+    if ((int64_t)source_width * dst_h > (int64_t)source_height * dst_w)
+        dst_h = (int)((int64_t)source_height * dst_w / source_width);
+    else
+        dst_w = (int)((int64_t)source_width * dst_h / source_height);
+    if (dst_w <= 0 || dst_h <= 0)
+        return;
+
+    int dst_x = (surface->width - dst_w) / 2;
+    int dst_y = (surface->height - dst_h) / 2;
     uint16_t *dst = (uint16_t *)surface->data + dst_y * surface->width + dst_x;
-    const uint16_t *src = frame_buffer;
-    for (int y = 0; y < copy_height; ++y) {
-        memcpy(dst, src, copy_width * sizeof(uint16_t));
+
+    if (dst_w == source_width && dst_h == source_height) {
+        for (int y = 0; y < dst_h; ++y) {
+            memcpy(dst, frame_buffer + (size_t)y * source_width,
+                   dst_w * sizeof(uint16_t));
+            dst += surface->width;
+        }
+        return;
+    }
+
+    // Nearest-neighbour scale, fixed point 16.16.
+    const uint32_t x_step = (uint32_t)(((uint64_t)source_width << 16) / dst_w);
+    const uint32_t y_step = (uint32_t)(((uint64_t)source_height << 16) / dst_h);
+    uint32_t sy = 0;
+    for (int y = 0; y < dst_h; ++y) {
+        const uint16_t *src = frame_buffer + (size_t)(sy >> 16) * source_width;
+        uint32_t sx = 0;
+        for (int x = 0; x < dst_w; ++x) {
+            dst[x] = src[sx >> 16];
+            sx += x_step;
+        }
         dst += surface->width;
-        src += info->width;
+        sy += y_step;
     }
 }
 
@@ -658,8 +617,13 @@ static int mjpeg_play(const char *filepath)
             (unsigned long)info->total_frames,
             info->microsec_per_frame ? 1000000.0f / info->microsec_per_frame : 0.0f);
 
-    uint32_t fb_size = info->width * info->height * 2;
-    uint16_t *frame_buf = rg_alloc(fb_size, MEM_SLOW | MEM_32BIT);
+    // The AVI header dimensions are not always trustworthy: the camera
+    // recorder stores 640x480 MJPEG frames under a 320x240 header. Start with
+    // a screen-sized buffer and pick the proper JPEG downscale per frame.
+    uint32_t fb_size = RG_SCREEN_WIDTH * RG_SCREEN_HEIGHT * 2;
+    uint16_t *frame_buf = rg_alloc(fb_size, MEM_SLOW | MEM_32BIT | MEM_NOPANIC);
+    if (!frame_buf)
+        frame_buf = malloc(fb_size);
     if (!frame_buf) {
         RG_LOGE("Frame buffer alloc failed");
         avi_player_close(&player);
@@ -674,12 +638,10 @@ static int mjpeg_play(const char *filepath)
         return -1;
     }
 
-    int dst_x = (RG_SCREEN_WIDTH - info->width) / 2;
-    int dst_y = (RG_SCREEN_HEIGHT - info->height) / 2;
-    if (dst_x < 0) dst_x = 0;
-    if (dst_y < 0) dst_y = 0;
-    int copy_w = info->width < RG_SCREEN_WIDTH ? info->width : RG_SCREEN_WIDTH;
-    int copy_h = info->height < RG_SCREEN_HEIGHT ? info->height : RG_SCREEN_HEIGHT;
+    // Last successfully decoded frame geometry, used when redrawing the UI
+    // while paused.
+    int last_src_w = info->width;
+    int last_src_h = info->height;
 
     // Keep the audio device initialized even for silent videos so the options
     // menu can still access the volume and output settings.
@@ -820,7 +782,7 @@ static int mjpeg_play(const char *filepath)
         }
 
         if (redraw_ui && ui.has_frame && ui.paused && !preview_pending) {
-            compose_video_frame(currentUpdate, frame_buf, info, dst_x, dst_y, copy_w, copy_h);
+            compose_video_frame(currentUpdate, frame_buf, last_src_w, last_src_h);
             draw_player_ui(currentUpdate, filepath, frame_count, info->total_frames,
                            frame_time, &ui);
             rg_display_submit(currentUpdate, 0);
@@ -851,31 +813,80 @@ static int mjpeg_play(const char *filepath)
             free(jpeg_data);
             dropped_frames++;
         } else {
-            esp_jpeg_image_cfg_t cfg = {
+            // The AVI header can disagree with the actual JPEG size (the
+            // camera recorder writes 640x480 frames with a 320x240 header).
+            // Probe the frame and pick the largest downscale that still fits
+            // the screen, then size the decode buffer from that.
+            esp_jpeg_image_cfg_t probe = {
                 .indata = jpeg_data,
                 .indata_size = jpeg_size,
-                .outbuf = (uint8_t *)frame_buf,
-                .outbuf_size = fb_size,
                 .out_format = JPEG_IMAGE_FORMAT_RGB565,
-                .out_scale = JPEG_IMAGE_SCALE_0,
-                .flags.swap_color_bytes = 0,
-                .advanced.working_buffer = work_buf,
-                .advanced.working_buffer_size = work_size,
             };
-            esp_jpeg_image_output_t out;
-            esp_err_t error = esp_jpeg_decode(&cfg, &out);
-            free(jpeg_data);
-            if (error != ESP_OK) {
-                RG_LOGW("Frame %lu decode failed: %d", (unsigned long)(frame_count - 1), error);
-            } else {
-                compose_video_frame(currentUpdate, frame_buf, info, dst_x, dst_y, copy_w, copy_h);
-                ui.has_frame = true;
-                if (ui.controls_visible || ui.paused) {
-                    draw_player_ui(currentUpdate, filepath, frame_count, info->total_frames,
-                                   frame_time, &ui);
+            esp_jpeg_image_output_t probe_out = {0};
+            esp_jpeg_image_scale_t scale = JPEG_IMAGE_SCALE_0;
+            bool probe_ok = false;
+            for (int s = JPEG_IMAGE_SCALE_0; s <= JPEG_IMAGE_SCALE_1_8; ++s) {
+                probe.out_scale = (esp_jpeg_image_scale_t)s;
+                if (esp_jpeg_get_image_info(&probe, &probe_out) != ESP_OK)
+                    break;
+                if (!probe_out.width || !probe_out.height)
+                    break;
+                probe_ok = true;
+                scale = (esp_jpeg_image_scale_t)s;
+                if (probe_out.width <= RG_SCREEN_WIDTH &&
+                    probe_out.height <= RG_SCREEN_HEIGHT)
+                    break;
+            }
+
+            if (probe_ok && probe_out.output_len > fb_size) {
+                uint16_t *larger = rg_alloc(probe_out.output_len,
+                                            MEM_SLOW | MEM_32BIT | MEM_NOPANIC);
+                if (!larger)
+                    larger = malloc(probe_out.output_len);
+                if (!larger) {
+                    RG_LOGE("Frame buffer resize to %lu failed",
+                            (unsigned long)probe_out.output_len);
+                    probe_ok = false;
+                } else {
+                    free(frame_buf);
+                    frame_buf = larger;
+                    fb_size = (uint32_t)probe_out.output_len;
                 }
-                rg_display_submit(currentUpdate, 0);
-                rendered_frames++;
+            }
+
+            if (probe_ok) {
+                esp_jpeg_image_cfg_t cfg = {
+                    .indata = jpeg_data,
+                    .indata_size = jpeg_size,
+                    .outbuf = (uint8_t *)frame_buf,
+                    .outbuf_size = fb_size,
+                    .out_format = JPEG_IMAGE_FORMAT_RGB565,
+                    .out_scale = scale,
+                    .flags.swap_color_bytes = 0,
+                    .advanced.working_buffer = work_buf,
+                    .advanced.working_buffer_size = work_size,
+                };
+                esp_jpeg_image_output_t out;
+                esp_err_t error = esp_jpeg_decode(&cfg, &out);
+                free(jpeg_data);
+                if (error != ESP_OK) {
+                    RG_LOGW("Frame %lu decode failed: %d (scale %d)",
+                            (unsigned long)(frame_count - 1), error, (int)scale);
+                } else {
+                    last_src_w = out.width;
+                    last_src_h = out.height;
+                    compose_video_frame(currentUpdate, frame_buf, last_src_w, last_src_h);
+                    ui.has_frame = true;
+                    if (ui.controls_visible || ui.paused) {
+                        draw_player_ui(currentUpdate, filepath, frame_count, info->total_frames,
+                                       frame_time, &ui);
+                    }
+                    rg_display_submit(currentUpdate, 0);
+                    rendered_frames++;
+                }
+            } else {
+                free(jpeg_data);
+                RG_LOGW("Frame %lu JPEG info failed", (unsigned long)(frame_count - 1));
             }
         }
         preview_pending = false;
@@ -948,15 +959,23 @@ void app_main(void)
     app = rg_system_init(&config);
     app->configNs = "video-player";
 
-    const char *video_path = app->romPath;
+    const char *media_path = app->romPath;
     updates[0] = rg_surface_create(RG_SCREEN_WIDTH, RG_SCREEN_HEIGHT, RG_PIXEL_565_LE, MEM_FAST);
     currentUpdate = updates[0];
 
-    if (video_path && strlen(video_path) > 0) {
-        RG_LOGI("Starting video playback: %s", video_path);
-        mjpeg_play(video_path);
+    if (media_path && strlen(media_path) > 0) {
+        if (rg_extension_match(media_path, "jpg jpeg png bmp")) {
+            RG_LOGI("Starting image viewer: %s", media_path);
+            media_play_image(currentUpdate, media_path);
+        } else if (rg_extension_match(media_path, "mp3 wav")) {
+            RG_LOGI("Starting audio playback: %s", media_path);
+            media_play_audio(currentUpdate, media_path);
+        } else {
+            RG_LOGI("Starting video playback: %s", media_path);
+            mjpeg_play(media_path);
+        }
     } else {
-        RG_LOGE("No video file specified");
+        RG_LOGE("No media file specified");
     }
 
     RG_LOGI("Exit video player");

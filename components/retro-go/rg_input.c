@@ -156,14 +156,23 @@ static inline bool _adc_setup_channel(adc_unit_t unit, adc_channel_t channel, ad
     #else
         err = ESP_ERR_NOT_SUPPORTED;
     #endif
-#else
-        err = esp_adc_cal_characterize(unit, atten, ADC_WIDTH_MAX - 1, 1100, &adc_chars);
-#endif
         if (err != ESP_OK)
         {
             RG_LOGW("Failed to calibrate ADC_UNIT_%d atten:%d error:0x%02X",
                     (int)unit, (int)atten, (int)err);
         }
+#else
+        // esp_adc_cal_characterize() returns the calibration *source*
+        // (eFuse VREF/TP/TP_FIT or default VREF), not an error code. eFuse
+        // TP_FIT (3) is a perfectly valid result.
+        esp_adc_cal_value_t cal_type = esp_adc_cal_characterize(
+            unit, atten, ADC_WIDTH_MAX - 1, 1100, &adc_chars);
+        if (cal_type == ESP_ADC_CAL_VAL_NOT_SUPPORTED)
+        {
+            RG_LOGW("Failed to calibrate ADC_UNIT_%d atten:%d (unsupported)",
+                    (int)unit, (int)atten);
+        }
+#endif
     }
     return true;
 }

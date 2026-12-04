@@ -117,6 +117,11 @@ static void application_init(retro_app_t *app)
     rg_storage_mkdir(app->paths.roms);
 
     rg_storage_scandir(app->paths.roms, scan_folder_cb, app, app->scan_recursive ? RG_SCANDIR_RECURSIVE : 0);
+    if (app->extra_roms[0])
+    {
+        rg_storage_mkdir(app->extra_roms);
+        rg_storage_scandir(app->extra_roms, scan_folder_cb, app, app->scan_recursive ? RG_SCANDIR_RECURSIVE : 0);
+    }
     rg_storage_scandir(app->paths.saves, scan_saves_cb, app, RG_SCANDIR_RECURSIVE);
     // rg_storage_scandir(app->paths.covers, scan_folder_cb3, app, RG_SCANDIR_RECURSIVE);
 
@@ -334,12 +339,18 @@ static void tab_refresh(tab_t *tab, const char *selected)
     memset(&tab->status, 0, sizeof(tab->status));
 
     const char *basepath = rg_unique_string(app->paths.roms);
+    const char *extrapath = app->extra_roms[0] ? rg_unique_string(app->extra_roms) : NULL;
     const char *folder = rg_unique_string(tab->navpath ?: basepath);
     size_t items_count = 0;
     char *ext = NULL;
 
-    if (folder == basepath)
+    if (folder == basepath || (extrapath && folder == extrapath))
         tab->navpath = NULL;
+
+    // At the top level both scan roots are presented as one combined list.
+    const bool at_root = (tab->navpath == NULL);
+    if (at_root)
+        folder = basepath;
 
     if (app->files_count > 0)
     {
@@ -352,7 +363,10 @@ static void tab_refresh(tab_t *tab, const char *selected)
             if (file->type == RETRO_TYPE_INVALID || !file->name)
                 continue;
 
-            if (file->folder != folder && strcmp(file->folder, folder) != 0)
+            bool in_folder = file->folder == folder || strcmp(file->folder, folder) == 0;
+            if (!in_folder && at_root && extrapath)
+                in_folder = file->folder == extrapath || strcmp(file->folder, extrapath) == 0;
+            if (!in_folder)
                 continue;
 
             if (file->type == RETRO_TYPE_FOLDER)
@@ -382,7 +396,13 @@ static void tab_refresh(tab_t *tab, const char *selected)
         gui_resize_list(tab, 6);
         sprintf(tab->listbox.items[0].text, _("Welcome to Retro-Go!"));
         sprintf(tab->listbox.items[1].text, " ");
-        sprintf(tab->listbox.items[2].text, _("Place roms in folder: %s"), rg_relpath(app->paths.roms));
+        if (app->extra_roms[0])
+            snprintf(tab->listbox.items[2].text, sizeof(tab->listbox.items[2].text),
+                     _("Place files in: %s or %s"), rg_relpath(app->paths.roms),
+                     rg_relpath(app->extra_roms));
+        else
+            snprintf(tab->listbox.items[2].text, sizeof(tab->listbox.items[2].text),
+                     _("Place roms in folder: %s"), rg_relpath(app->paths.roms));
         sprintf(tab->listbox.items[3].text, _("With file extension: %s"), app->extensions);
         sprintf(tab->listbox.items[4].text, " ");
         sprintf(tab->listbox.items[5].text, _("You can hide this tab in the menu"));
@@ -495,17 +515,24 @@ bool application_path_to_file(const char *path, retro_file_t *file)
 
     for (int i = 0; i < apps_count; ++i)
     {
-        size_t baselen = strlen(apps[i]->paths.roms);
-        if (strncmp(path, apps[i]->paths.roms, baselen) == 0 && path[baselen] == '/')
+        const char *roots[] = {apps[i]->paths.roms, apps[i]->extra_roms};
+        for (size_t r = 0; r < RG_COUNT(roots); ++r)
         {
-            *file = (retro_file_t) {
-                .name = strdup(rg_basename(path)),
-                .folder = rg_unique_string(rg_dirname(path)),
-                .saves = 0xFF, // We don't know, but we want gui_load_preview to check if needed
-                .type = RETRO_TYPE_FILE,
-                .app = apps[i],
-            };
-            return true;
+            if (!roots[r] || !roots[r][0])
+                continue;
+
+            size_t baselen = strlen(roots[r]);
+            if (strncmp(path, roots[r], baselen) == 0 && path[baselen] == '/')
+            {
+                *file = (retro_file_t) {
+                    .name = strdup(rg_basename(path)),
+                    .folder = rg_unique_string(rg_dirname(path)),
+                    .saves = 0xFF, // We don't know, but we want gui_load_preview to check if needed
+                    .type = RETRO_TYPE_FILE,
+                    .app = apps[i],
+                };
+                return true;
+            }
         }
     }
 
@@ -601,6 +628,16 @@ static void show_file_info(retro_file_t *file)
 
 void application_show_file_menu(retro_file_t *file, bool advanced)
 {
+    // Media apps have no save states: selecting an item starts it immediately,
+    // exactly like choosing "New game" for a game.
+    if (file && file->app && file->app->direct_launch)
+    {
+        crc_cache_save();
+        gui_save_config();
+        application_start(file, -1);
+        return;
+    }
+
     char *rom_path = strdup(get_file_path(file));
     char *sram_path = rg_emu_get_path(RG_PATH_SAVE_SRAM, rom_path);
     rg_emu_states_t *savestates = rg_emu_get_states(rom_path, 4);
@@ -781,7 +818,13 @@ void applications_init(void)
     // application("Neo Geo Pocket Color", "ngp", "ngp ngc zip", "ngpocket-go", 0);
     application("DOOM", "doom", "wad zip", "prboom-go", 0);
     application("MSX", "msx", "rom mx1 mx2 dsk", "fmsx", 0);
-    application("Video Player", "vp", "mp4 avi mkv raw", "video-player", 0);
+    retro_app_t *video_app = application("Video Player", "vp", "avi mp3 jpg jpeg png bmp", "video-player", 0);
+    if (video_app)
+    {
+        video_app->direct_launch = true;
+        // Camera recordings live under the storage root, next to roms.
+        snprintf(video_app->extra_roms, sizeof(video_app->extra_roms), "%s", RG_STORAGE_ROOT "/camera");
+    }
     // IBM PC/XT/AT emulator (tiny386) + 金庸群侠传 (jysdl-go) via .lua stubs.
     // The .lua stub lives in roms/dos root and its game data in a same-named
     // subfolder, so scan top-level only (otherwise the game's own .lua files

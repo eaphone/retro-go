@@ -1,6 +1,7 @@
 #include "rg_system.h"
 #include "rg_coplay.h"
 #include "rg_gui.h"
+#include "rg_docker.h"
 
 #include <cJSON.h>
 #include <math.h>
@@ -2220,6 +2221,7 @@ void rg_gui_debug_menu(void)
 #ifdef RG_MIC_ENABLED
         {0x008, "Mic test  ",           NULL, RG_DIALOG_FLAG_NORMAL, NULL},
 #endif
+        {0x009, "UART debug",           NULL, RG_DIALOG_FLAG_NORMAL, NULL},
         RG_DIALOG_END
     };
 
@@ -2289,6 +2291,10 @@ void rg_gui_debug_menu(void)
         rg_mic_test_run();
         break;
 #endif
+    case 0x009:
+        rg_input_wait_for_key(RG_KEY_ANY, false, 1000);
+        rg_docker_debug_run();
+        break;
     case 0x100:
         rg_display_clear(C_BLACK);
         rg_display_set_geometry(

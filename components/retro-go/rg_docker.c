@@ -18,11 +18,14 @@
 
 #include <string.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <driver/uart.h>
 #include <driver/gpio.h>
 #include <esp_timer.h>
 #include <esp_partition.h>
 #include <esp_system.h>
+#include <nvs.h>
+#include <nvs_flash.h>
 
 #define CB_UART             UART_NUM_1
 #define CB_BAUD             115200
@@ -43,6 +46,44 @@
 static uint8_t s_frame[7 + CB_MAX_PAYLOAD];
 static size_t s_frame_len;
 static int s_hw_mode = -1;
+
+static uint32_t s_rx_bytes;
+static uint32_t s_rx_frames;
+static uint32_t s_tx_frames;
+static uint32_t s_crc_errors;
+static uint8_t s_last_type;
+static uint8_t s_last_seq;
+static uint8_t s_last_len;
+static uint8_t s_last_payload[16];
+
+static bool docker_handshake(char *info, size_t info_size);
+
+static volatile bool s_debug_active = false;
+static volatile bool s_monitor_active = false;
+static bool s_monitor_started = false;
+static void rg_docker_start_monitor(void);
+
+static void set_aiagent_boot_mode(int mode)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open("docker", NVS_READWRITE, &h);
+
+    if (err == ESP_ERR_NVS_NOT_INITIALIZED) {
+        nvs_flash_init();
+        err = nvs_open("docker", NVS_READWRITE, &h);
+    }
+    if (err == ESP_OK) {
+        int32_t current = 0;
+        /* aiAgent's web UI can request a one-shot mode (1..4) in this same
+         * key.  Do not clobber it when the dock handshake wants car mode. */
+        if (nvs_get_i32(h, "boot_mode", &current) != ESP_OK ||
+            current < 1 || current > 4) {
+            nvs_set_i32(h, "boot_mode", mode);
+            nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+}
 
 static uint16_t crc16_ccitt_false(const uint8_t *data, size_t len)
 {
@@ -74,6 +115,8 @@ static void handle_frame(uint8_t type, const uint8_t *payload, uint8_t len)
 
 static void feed_byte(uint8_t b)
 {
+    s_rx_bytes++;
+
     if (s_frame_len == 0 && b != CB_HDR0)
         return;
 
@@ -95,8 +138,17 @@ static void feed_byte(uint8_t b)
         if (s_frame_len == need) {
             uint16_t crc = crc16_ccitt_false(&s_frame[2], need - 2);
             uint16_t got = s_frame[need - 2] | ((uint16_t)s_frame[need - 1] << 8);
-            if (crc == got)
+            if (crc == got) {
+                s_rx_frames++;
+                s_last_type = s_frame[3];
+                s_last_seq = s_frame[4];
+                s_last_len = s_frame[2];
+                memcpy(s_last_payload, &s_frame[5],
+                       s_last_len < sizeof(s_last_payload) ? s_last_len : sizeof(s_last_payload));
                 handle_frame(s_frame[3], &s_frame[5], s_frame[2]);
+            } else {
+                s_crc_errors++;
+            }
             s_frame_len = 0;
         }
     }
@@ -116,6 +168,7 @@ static void send_frame(uint8_t type, uint8_t seq, const uint8_t *payload, uint8_
     buf[5 + len] = crc & 0xFF;
     buf[6 + len] = (crc >> 8) & 0xFF;
     uart_write_bytes(CB_UART, buf, 7 + len);
+    s_tx_frames++;
 }
 
 static bool wait_for_hw(int timeout_ms)
@@ -177,8 +230,10 @@ bool rg_docker_check_and_switch(void)
     gpio_config(&io);
     rg_task_delay(5);
 
-    if (gpio_get_level(DOCKER_MODE_PIN) == 0)
+    if (gpio_get_level(DOCKER_MODE_PIN) == 0) {
+        rg_docker_start_monitor();
         return false;
+    }
 
     RG_LOGI("docker: DOCKER_MODE_PIN high, probing control board...");
 
@@ -193,6 +248,7 @@ bool rg_docker_check_and_switch(void)
 
     if (uart_driver_install(CB_UART, 1024, 1024, 0, NULL, 0) != ESP_OK) {
         RG_LOGE("docker: uart install failed");
+        rg_docker_start_monitor();
         return false;
     }
     uart_param_config(CB_UART, &cfg);
@@ -200,6 +256,20 @@ bool rg_docker_check_and_switch(void)
                  UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     gpio_set_pull_mode(DOCKERUART_RX, GPIO_PULLUP_ONLY);
     uart_flush_input(CB_UART);
+
+    /* Prefer the current ASCII protocol: PING, then INFO.  A car control
+     * board switches to aiAgent and starts car mode inside docker_handshake. */
+    char ascii_info[128];
+    if (docker_handshake(ascii_info, sizeof(ascii_info))) {
+        RG_LOGI("docker: ASCII control board (info=%s)", ascii_info);
+        uart_driver_delete(CB_UART);
+        reset_pin(DOCKERUART_RX);
+        reset_pin(DOCKERUART_TX);
+        gpio_set_direction(DOCKER_MODE_PIN, GPIO_MODE_INPUT);
+        gpio_set_pull_mode(DOCKER_MODE_PIN, GPIO_PULLDOWN_ONLY);
+        rg_docker_start_monitor();
+        return false;
+    }
 
     s_frame_len = 0;
     s_hw_mode = -1;
@@ -234,7 +304,290 @@ bool rg_docker_check_and_switch(void)
     gpio_set_pull_mode(DOCKER_MODE_PIN, GPIO_PULLDOWN_ONLY);
 
     RG_LOGI("docker: staying in retro-go (hw_mode=%d)", s_hw_mode);
+    rg_docker_start_monitor();
     return false;
+}
+
+static bool docker_read_line(char *out, size_t out_size, int timeout_ms)
+{
+    int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+    size_t len = 0;
+
+    while (esp_timer_get_time() < deadline) {
+        uint8_t b;
+        if (uart_read_bytes(CB_UART, &b, 1, pdMS_TO_TICKS(5)) == 1) {
+            if (b == '\r' || b == '\n') {
+                if (len > 0) {
+                    out[len] = '\0';
+                    return true;
+                }
+            } else if (len < out_size - 1) {
+                out[len++] = (char)b;
+            }
+        }
+    }
+    if (len > 0) {
+        out[len] = '\0';
+        return true;
+    }
+    return false;
+}
+
+static bool docker_handshake(char *info, size_t info_size)
+{
+    char line[128];
+
+    info[0] = '\0';
+    uart_flush_input(CB_UART);
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uart_write_bytes(CB_UART, "PING\r\n", 6);
+
+        int64_t deadline = esp_timer_get_time() + 250000;
+        while (esp_timer_get_time() < deadline) {
+            if (!docker_read_line(line, sizeof(line), 150))
+                break;
+
+            if (strcmp(line, "PONG") != 0)
+                continue;
+
+            uart_write_bytes(CB_UART, "INFO\r\n", 6);
+            int64_t info_deadline = esp_timer_get_time() + 300000;
+            while (esp_timer_get_time() < info_deadline) {
+                if (!docker_read_line(line, sizeof(line), 150))
+                    break;
+                if (strncmp(line, "CB INFO", 7) == 0) {
+                    strncpy(info, line, info_size - 1);
+                    info[info_size - 1] = '\0';
+
+                    /* Car detected: hand the boot over to the aiAgent factory
+                     * image and tell it to start directly in car mode. */
+                    if (strstr(info, "KIND=CAR") != NULL) {
+                        set_aiagent_boot_mode(3);
+                        if (request_aiagent_boot())
+                            esp_restart();
+                    }
+                    return true;
+                }
+                if (strcmp(line, "ERR") == 0) {
+                    strncpy(info, "INFO ERR (no INFO command)", info_size - 1);
+                    info[info_size - 1] = '\0';
+                    return true;
+                }
+            }
+            strncpy(info, "PONG (no INFO response)", info_size - 1);
+            info[info_size - 1] = '\0';
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static void docker_monitor_task(void *arg)
+{
+    (void)arg;
+
+    uart_config_t cfg = {
+        .baud_rate = CB_BAUD,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+
+    for (;;) {
+        if (s_debug_active || s_monitor_active) {
+            vTaskDelay(pdMS_TO_TICKS(200));
+            continue;
+        }
+
+        if (gpio_get_level(DOCKER_MODE_PIN) == 0) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+
+        s_monitor_active = true;
+
+        if (uart_driver_install(CB_UART, 1024, 1024, 0, NULL, 0) == ESP_OK) {
+            uart_param_config(CB_UART, &cfg);
+            uart_set_pin(CB_UART, DOCKERUART_TX, DOCKERUART_RX,
+                         UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+            gpio_set_pull_mode(DOCKERUART_RX, GPIO_PULLUP_ONLY);
+            uart_flush_input(CB_UART);
+
+            char info[128];
+            docker_handshake(info, sizeof(info));
+
+            uart_driver_delete(CB_UART);
+            reset_pin(DOCKERUART_RX);
+            reset_pin(DOCKERUART_TX);
+        }
+
+        s_monitor_active = false;
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+static void rg_docker_start_monitor(void)
+{
+    if (s_monitor_started)
+        return;
+    s_monitor_started = true;
+    xTaskCreatePinnedToCore(docker_monitor_task, "docker_mon", 4096, NULL, 1, NULL, 0);
+}
+
+void rg_docker_debug_run(void)
+{
+    gpio_config_t io = {
+        .pin_bit_mask = (1ULL << DOCKER_MODE_PIN) |
+                        (1ULL << DOCKERUART_RX) |
+                        (1ULL << DOCKERUART_TX),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+    };
+    gpio_config(&io);
+
+    s_debug_active = true;
+    for (int i = 0; i < 40 && s_monitor_active; i++)
+        rg_task_delay(50);
+
+    bool uart_ok = false;
+    uart_config_t cfg = {
+        .baud_rate = CB_BAUD,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+
+    esp_err_t err = uart_driver_install(CB_UART, 1024, 1024, 0, NULL, 0);
+    if (err == ESP_OK) {
+        uart_param_config(CB_UART, &cfg);
+        uart_set_pin(CB_UART, DOCKERUART_TX, DOCKERUART_RX,
+                     UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+        gpio_set_pull_mode(DOCKERUART_RX, GPIO_PULLUP_ONLY);
+        gpio_input_enable(DOCKERUART_TX);
+        uart_flush_input(CB_UART);
+        uart_ok = true;
+    }
+
+    char last[128] = "";
+    char info[128] = "MODE LOW";
+    char line[128];
+    int line_len = 0;
+    unsigned rx_bytes = 0, rx_lines = 0, tx_lines = 0;
+
+    char buf[512];
+
+    bool linked = false;
+    int last_mode = -1;
+    int64_t next_try = 0;
+    uint32_t last_keys = 0;
+
+    for (;;) {
+        int mode = gpio_get_level(DOCKER_MODE_PIN);
+
+        if (mode != last_mode) {
+            last_mode = mode;
+            next_try = 0;
+        }
+
+        if (!mode) {
+            linked = false;
+            snprintf(info, sizeof(info), "MODE LOW");
+        } else if (uart_ok && !linked && esp_timer_get_time() >= next_try) {
+            if (docker_handshake(info, sizeof(info))) {
+                linked = true;
+            } else {
+                linked = false;
+                snprintf(info, sizeof(info), "HANDSHAKE FAIL");
+                next_try = esp_timer_get_time() + 2000000;
+            }
+        }
+
+        if (uart_ok) {
+            uint8_t b;
+            while (uart_read_bytes(CB_UART, &b, 1, 0) == 1) {
+                rx_bytes++;
+                if (b == '\r' || b == '\n') {
+                    if (line_len > 0) {
+                        line[line_len] = '\0';
+                        strncpy(last, line, sizeof(last) - 1);
+                        last[sizeof(last) - 1] = '\0';
+                        if (strncmp(line, "CB INFO", 7) == 0) {
+                            strncpy(info, line, sizeof(info) - 1);
+                            info[sizeof(info) - 1] = '\0';
+                            linked = true;
+                        }
+                        rx_lines++;
+                        line_len = 0;
+                    }
+                } else if (line_len < (int)sizeof(line) - 1) {
+                    line[line_len++] = (char)b;
+                }
+            }
+        }
+
+        int rx = gpio_get_level(DOCKERUART_RX);
+        int tx = gpio_get_level(DOCKERUART_TX);
+
+        const char *link_status = !uart_ok ? "UART FAIL" :
+                                  !mode     ? "MODE LOW"  :
+                                  linked    ? "OK"        : "WAIT";
+
+        snprintf(buf, sizeof(buf),
+                 "UART DEBUG (ASCII)%s\n"
+                 "MODE=%d:%d  RX=%d:%d  TX=%d:%d\n"
+                 "115200 8N1\n"
+                 "LINK: %s\n"
+                 "INFO: %.72s\n"
+                 "RX %u/%u  TX %u\n"
+                 "last: %.48s\n"
+                 "A=PING START=STOP B=exit",
+                 uart_ok ? "" : " (UART FAILED)",
+                 DOCKER_MODE_PIN, mode,
+                 DOCKERUART_RX, rx,
+                 DOCKERUART_TX, tx,
+                 link_status,
+                 info,
+                 rx_bytes, rx_lines, tx_lines,
+                 last);
+        rg_gui_draw_message("%s", buf);
+
+        uint32_t keys = rg_input_read_gamepad();
+        if (keys & RG_KEY_B)
+            break;
+
+        uint32_t pressed = keys & ~last_keys;
+        last_keys = keys;
+
+        if (uart_ok && (pressed & RG_KEY_A)) {
+            uart_write_bytes(CB_UART, "PING\r\n", 6);
+            tx_lines++;
+        }
+        if (uart_ok && (pressed & RG_KEY_START)) {
+            uart_write_bytes(CB_UART, "STOP\r\n", 6);
+            tx_lines++;
+        }
+        if (uart_ok && (pressed & RG_KEY_SELECT)) {
+            uart_write_bytes(CB_UART, "LED 30 1\r\n", 10);
+            tx_lines++;
+        }
+
+        rg_task_delay(50);
+    }
+
+    if (uart_ok)
+        uart_driver_delete(CB_UART);
+    reset_pin(DOCKERUART_RX);
+    reset_pin(DOCKERUART_TX);
+    gpio_set_direction(DOCKER_MODE_PIN, GPIO_MODE_INPUT);
+    gpio_set_pull_mode(DOCKER_MODE_PIN, GPIO_PULLDOWN_ONLY);
+    s_debug_active = false;
 }
 
 #else
@@ -242,6 +595,12 @@ bool rg_docker_check_and_switch(void)
 bool rg_docker_check_and_switch(void)
 {
     return false;
+}
+
+void rg_docker_debug_run(void)
+{
+    rg_gui_draw_message("UART debug\n\nDOCKER pins not defined");
+    rg_task_delay(1500);
 }
 
 #endif

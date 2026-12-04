@@ -19,6 +19,9 @@ extern "C" {
  */
 bool rg_docker_check_and_switch(void);
 
+/* Live UART/pin debug screen (debug menu). Exits on B. */
+void rg_docker_debug_run(void);
+
 #ifdef __cplusplus
 }
 #endif

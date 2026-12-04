@@ -73,14 +73,8 @@ static void set_aiagent_boot_mode(int mode)
         err = nvs_open("docker", NVS_READWRITE, &h);
     }
     if (err == ESP_OK) {
-        int32_t current = 0;
-        /* aiAgent's web UI can request a one-shot mode (1..4) in this same
-         * key.  Do not clobber it when the dock handshake wants car mode. */
-        if (nvs_get_i32(h, "boot_mode", &current) != ESP_OK ||
-            current < 1 || current > 4) {
-            nvs_set_i32(h, "boot_mode", mode);
-            nvs_commit(h);
-        }
+        nvs_set_i32(h, "boot_mode", mode);
+        nvs_commit(h);
         nvs_close(h);
     }
 }
@@ -360,10 +354,14 @@ static bool docker_handshake(char *info, size_t info_size)
                     strncpy(info, line, info_size - 1);
                     info[info_size - 1] = '\0';
 
-                    /* Car detected: hand the boot over to the aiAgent factory
-                     * image and tell it to start directly in car mode. */
+                    /* Car: aiAgent starts directly in car mode. Dock: aiAgent
+                     * starts in its normal Agent mode. */
                     if (strstr(info, "KIND=CAR") != NULL) {
                         set_aiagent_boot_mode(3);
+                        if (request_aiagent_boot())
+                            esp_restart();
+                    } else if (strstr(info, "KIND=DOCK") != NULL) {
+                        set_aiagent_boot_mode(0);
                         if (request_aiagent_boot())
                             esp_restart();
                     }

@@ -43,6 +43,15 @@
 /* The dual-boot bootloader (aiAgent) looks for "AIA1" in otadata. */
 #define AIAGENT_OTA_MAGIC   0x41494131u
 
+/* aiAgent app_mode_t values (main.c). */
+#define AIAGENT_MODE_AGENT       0
+#define AIAGENT_MODE_USB_DISPLAY 2
+#define AIAGENT_MODE_CAR         3
+
+/* ESP32-S3 native USB D-/D+. A docked USB host pulls at least one line high. */
+#define DOCKER_USB_PIN_DM   GPIO_NUM_19
+#define DOCKER_USB_PIN_DP   GPIO_NUM_20
+
 static uint8_t s_frame[7 + CB_MAX_PAYLOAD];
 static size_t s_frame_len;
 static int s_hw_mode = -1;
@@ -63,6 +72,26 @@ static volatile bool s_monitor_active = false;
 static bool s_monitor_started = false;
 static void rg_docker_start_monitor(void);
 
+/* Auto-boot into aiAgent is disabled for now.  Detection still records the
+ * mode that would be used so the UART debug view can display it. */
+static bool s_auto_switch_aiagent = true;
+static volatile int s_pending_aiagent_mode = -1;
+
+static void set_pending_aiagent_mode(int mode)
+{
+    s_pending_aiagent_mode = mode;
+}
+
+static const char *pending_aiagent_label(void)
+{
+    switch (s_pending_aiagent_mode) {
+    case AIAGENT_MODE_AGENT:       return "AGENT";
+    case AIAGENT_MODE_USB_DISPLAY: return "USB";
+    case AIAGENT_MODE_CAR:         return "CAR";
+    default:                       return "-";
+    }
+}
+
 static void set_aiagent_boot_mode(int mode)
 {
     nvs_handle_t h;
@@ -77,6 +106,34 @@ static void set_aiagent_boot_mode(int mode)
         nvs_commit(h);
         nvs_close(h);
     }
+}
+
+/*
+ * A docked USB host pulls D- or D+ high. When that is the case, aiAgent
+ * should start directly in USB Display mode instead of its normal Agent mode.
+ */
+static bool docker_usb_display_attached(void)
+{
+    gpio_config_t io = {
+        .pin_bit_mask = (1ULL << DOCKER_USB_PIN_DM) | (1ULL << DOCKER_USB_PIN_DP),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io);
+    rg_task_delay(5);
+
+    int dm = gpio_get_level(DOCKER_USB_PIN_DM);
+    int dp = gpio_get_level(DOCKER_USB_PIN_DP);
+
+    /* Leave the USB pins in their reset state for the next firmware. */
+    gpio_reset_pin(DOCKER_USB_PIN_DM);
+    gpio_reset_pin(DOCKER_USB_PIN_DP);
+
+    RG_LOGI("docker: USB detect D-=%d D+=%d -> %s", dm, dp,
+            (dm || dp) ? "USB display" : "agent");
+    return dm || dp;
 }
 
 static uint16_t crc16_ccitt_false(const uint8_t *data, size_t len)
@@ -286,9 +343,29 @@ bool rg_docker_check_and_switch(void)
 
     bool switch_to_aiagent = (s_hw_mode >= 0) && ((s_hw_mode & 0x03) != 0);
 
-    if (switch_to_aiagent && request_aiagent_boot()) {
-        RG_LOGI("docker: hw_mode.kind=%d -> booting aiAgent", s_hw_mode & 0x03);
-        esp_restart();
+    if (switch_to_aiagent) {
+        int kind = s_hw_mode & 0x03;
+        int mode = AIAGENT_MODE_AGENT;
+
+        if (kind == 1) {
+            mode = AIAGENT_MODE_CAR;
+        } else if (kind == 2) {
+            /* base/dock: USB display if a host is attached, otherwise Agent. */
+            mode = docker_usb_display_attached()
+                       ? AIAGENT_MODE_AGENT
+                       : AIAGENT_MODE_USB_DISPLAY;
+        }
+
+        set_pending_aiagent_mode(mode);
+        RG_LOGI("docker: would switch to aiAgent mode %d (auto disabled)", mode);
+
+        if (s_auto_switch_aiagent) {
+            set_aiagent_boot_mode(mode);
+            if (request_aiagent_boot()) {
+                RG_LOGI("docker: hw_mode.kind=%d -> booting aiAgent", kind);
+                esp_restart();
+            }
+        }
     }
 
     uart_driver_delete(CB_UART);
@@ -354,16 +431,29 @@ static bool docker_handshake(char *info, size_t info_size)
                     strncpy(info, line, info_size - 1);
                     info[info_size - 1] = '\0';
 
-                    /* Car: aiAgent starts directly in car mode. Dock: aiAgent
-                     * starts in its normal Agent mode. */
+                    /* Car: aiAgent starts directly in car mode. Dock: normal
+                     * Agent mode, unless a USB host is attached, in which case
+                     * aiAgent starts in USB Display mode.  Automatic boot is
+                     * currently disabled; just record the target for the
+                     * UART debug view. */
                     if (strstr(info, "KIND=CAR") != NULL) {
-                        set_aiagent_boot_mode(3);
-                        if (request_aiagent_boot())
-                            esp_restart();
+                        set_pending_aiagent_mode(AIAGENT_MODE_CAR);
+                        if (s_auto_switch_aiagent) {
+                            set_aiagent_boot_mode(AIAGENT_MODE_CAR);
+                            if (request_aiagent_boot())
+                                esp_restart();
+                        }
                     } else if (strstr(info, "KIND=DOCK") != NULL) {
-                        set_aiagent_boot_mode(0);
-                        if (request_aiagent_boot())
-                            esp_restart();
+                        int mode = docker_usb_display_attached()
+                                       ? AIAGENT_MODE_AGENT
+                                       : AIAGENT_MODE_USB_DISPLAY;
+                        set_pending_aiagent_mode(mode);
+                        RG_LOGI("docker: KIND=DOCK -> aiAgent mode %d (auto disabled)", mode);
+                        if (s_auto_switch_aiagent) {
+                            set_aiagent_boot_mode(mode);
+                            if (request_aiagent_boot())
+                                esp_restart();
+                        }
                     }
                     return true;
                 }
@@ -447,6 +537,11 @@ void rg_docker_debug_run(void)
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
     };
     gpio_config(&io);
+
+    /* 19/20 are USB D-/D+ on the S3; only enable the input path so their
+     * levels can be sampled without assigning them to a new peripheral. */
+    gpio_input_enable(GPIO_NUM_19);
+    gpio_input_enable(GPIO_NUM_20);
 
     s_debug_active = true;
     for (int i = 0; i < 40 && s_monitor_active; i++)
@@ -532,16 +627,18 @@ void rg_docker_debug_run(void)
 
         int rx = gpio_get_level(DOCKERUART_RX);
         int tx = gpio_get_level(DOCKERUART_TX);
+        int gpio19 = gpio_get_level(GPIO_NUM_19);
+        int gpio20 = gpio_get_level(GPIO_NUM_20);
 
         const char *link_status = !uart_ok ? "UART FAIL" :
                                   !mode     ? "MODE LOW"  :
                                   linked    ? "OK"        : "WAIT";
 
         snprintf(buf, sizeof(buf),
-                 "UART DEBUG (ASCII)%s\n"
+                 "UART DEBUG (ASCII)%s 115200\n"
                  "MODE=%d:%d  RX=%d:%d  TX=%d:%d\n"
-                 "115200 8N1\n"
-                 "LINK: %s\n"
+                 "GPIO19=%d  GPIO20=%d\n"
+                 "LINK: %s  AI: %s\n"
                  "INFO: %.72s\n"
                  "RX %u/%u  TX %u\n"
                  "last: %.48s\n"
@@ -550,7 +647,8 @@ void rg_docker_debug_run(void)
                  DOCKER_MODE_PIN, mode,
                  DOCKERUART_RX, rx,
                  DOCKERUART_TX, tx,
-                 link_status,
+                 gpio19, gpio20,
+                 link_status, pending_aiagent_label(),
                  info,
                  rx_bytes, rx_lines, tx_lines,
                  last);

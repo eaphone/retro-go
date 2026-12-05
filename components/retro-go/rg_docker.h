@@ -7,19 +7,23 @@ extern "C" {
 #endif
 
 /*
- * Boot-time dock detection.
+ * Dock detection for retro-go.
  *
- * When DOCKER_MODE_PIN is high, query the control board over
- * DOCKERUART_RX/DOCKERUART_TX (115200 8N1, controlboard-uart.md protocol).
- * If the reported hw_mode.kind (bits 1:0) is non-zero, request the dual-boot
- * bootloader to start the factory (aiAgent) image and restart.
+ * DOCKER_MODE_PIN high means the control board/dock is present: hand over to
+ * the aiAgent factory image immediately. No UART and no boot_mode are used;
+ * aiAgent receives the control-board type: CAR -> car mode, DOCK -> GPIO20
+ * high ? USB Display : Agent.
  *
- * Returns false when not docked / no control board / hw_mode.kind == 0.
+ * Returns false when DOCKER_MODE_PIN is low.
  * Never returns when it switches to aiAgent.
  */
 bool rg_docker_check_and_switch(void);
 
-/* Live UART/pin debug screen (debug menu). Exits on B. */
+/* Mark the next factory boot as a manual app launch from retro-go, so aiAgent
+ * skips its own dock/undock monitor. */
+void rg_docker_set_manual_aiagent(bool manual);
+
+/* Live pin debug screen (debug menu). Exits on B. */
 void rg_docker_debug_run(void);
 
 #ifdef __cplusplus

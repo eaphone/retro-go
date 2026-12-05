@@ -269,6 +269,9 @@ static void system_monitor_task(void *arg)
         rg_system_set_indicator(RG_INDICATOR_POWER_LOW, (battery.present && battery.level <= 2.f));
         update_indicators(false);
 
+        /* Docked control board: hand over to aiAgent; it owns the mode logic. */
+        rg_docker_check_and_switch();
+
         // Try to avoid complex conversions that could allocate, prefer rounding/ceiling if necessary.
         rg_system_log(RG_LOG_VERBOSE, NULL, "STACK:%d, HEAP:%d+%d (%d+%d), BUSY:%d%%, FPS:%d (S:%d R:%d+%d), BAT:%d",
             statistics.freeStack[0],
@@ -963,6 +966,11 @@ void rg_system_exit(void)
 
 void rg_system_switch_app(const char *partition, const char *name, const char *args, int save_slot, uint32_t flags)
 {
+    /* A NULL/factory partition is the manual "enter aiAgent" path from a
+     * retro-go app; tell aiAgent not to run its dock/undock monitor. */
+    if (!partition)
+        rg_docker_set_manual_aiagent(true);
+
     RG_LOGI("Switching to app %s (%s)", partition ?: "-", name ?: "-");
 
     if (update_boot_config(partition, name, args, save_slot, flags))

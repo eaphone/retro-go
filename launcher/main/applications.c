@@ -1,4 +1,5 @@
 #include <rg_system.h>
+#include <rg_docker.h>
 #include <esp_partition.h>
 #ifdef COPLAY_ENABLED
 #include <rg_coplay.h>
@@ -788,6 +789,9 @@ static void aiagent_tab_handler(gui_event_t event, tab_t *tab)
         }
         else
         {
+            /* Manual launch from the launcher: aiAgent must not run its own
+             * dock/undock monitor this time. */
+            rg_docker_set_manual_aiagent(true);
             RG_LOGI("Requested aiAgent boot; restarting...");
             rg_system_restart();
         }

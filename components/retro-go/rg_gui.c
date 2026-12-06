@@ -602,6 +602,20 @@ void rg_gui_draw_icons(void)
         rg_gui_draw_rect(x_pos + width + 2, y_pos + 2, 2, height - 4, 1, color_border, C_NONE);
         rg_gui_draw_rect(x_pos + 1, y_pos + 1, width_fill, height - 2, 0, 0, color_fill);
         rg_gui_draw_rect(x_pos + 1 + width_fill, y_pos + 1, width - width_fill, height - 2, 0, 0, color_empty);
+
+        /* Charging: replace the level fill with a yellow lightning bolt. */
+        if (battery.charging && height >= 6)
+        {
+            int bx = x_pos + width / 2;
+            int by = y_pos + 1;
+            int bh = height - 2;
+            int seg = RG_MAX(2, bh / 3);
+
+            rg_gui_draw_rect(x_pos + 1, y_pos + 1, width, height - 2, 0, C_NONE, C_BLACK);
+            rg_gui_draw_rect(bx + 1, by, 3, seg + 1, 0, C_NONE, C_YELLOW);
+            rg_gui_draw_rect(bx - 1, by + seg, 3, seg + 1, 0, C_NONE, C_YELLOW);
+            rg_gui_draw_rect(bx - 3, by + seg * 2, 3, bh - seg * 2, 0, C_NONE, C_YELLOW);
+        }
     }
 
     if (network.state > RG_NETWORK_DISCONNECTED)

@@ -17,6 +17,7 @@
 
 #include <stdio.h>
 #include <driver/gpio.h>
+#include <esp_ota_ops.h>
 #include <esp_partition.h>
 #include <esp_system.h>
 #include <nvs.h>
@@ -78,6 +79,31 @@ static bool request_aiagent_boot(void)
     return true;
 }
 
+/*
+ * Remember which retro-go app was running so aiAgent can return to it instead
+ * of always restarting the launcher. The app's ROM/args stay in NS_BOOT.
+ */
+static void save_resume_app(void)
+{
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    const char *label = (running && running->label[0]) ? running->label : "launcher";
+    nvs_handle_t h;
+    esp_err_t err = nvs_open("docker", NVS_READWRITE, &h);
+
+    if (err == ESP_ERR_NVS_NOT_INITIALIZED) {
+        nvs_flash_init();
+        err = nvs_open("docker", NVS_READWRITE, &h);
+    }
+    if (err == ESP_OK) {
+        nvs_set_str(h, "resume_part", label);
+        nvs_commit(h);
+        nvs_close(h);
+        RG_LOGI("docker: resume app saved: %s", label);
+    } else {
+        RG_LOGW("docker: cannot save resume app: %s", esp_err_to_name(err));
+    }
+}
+
 bool rg_docker_check_and_switch(void)
 {
     gpio_config_t io = {
@@ -92,7 +118,8 @@ bool rg_docker_check_and_switch(void)
     if (gpio_get_level(DOCKER_MODE_PIN) == 0)
         return false;
 
-    /* aiAgent owns the dock mode decision (GPIO19/20 -> USB Display/Agent). */
+    /* aiAgent owns the dock mode decision (type -> car/dock, GPIO20). */
+    save_resume_app();
     RG_LOGI("docker: DOCKER_MODE_PIN high -> booting aiAgent");
     if (request_aiagent_boot()) {
         RG_LOGI("docker: booting aiAgent");

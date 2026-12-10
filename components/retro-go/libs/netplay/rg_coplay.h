@@ -131,6 +131,12 @@ void rg_coplay_client_run(void);
  */
 void rg_coplay_client_deinit(void);
 
+/**
+ * True while a CoPlay host/client session owns the SPI pins. GPIO3 is both
+ * the CoPlay CS line and DOCKER_MODE_PIN, so dock detection must be paused.
+ */
+bool rg_coplay_busy(void);
+
 #ifdef __cplusplus
 }
 #endif

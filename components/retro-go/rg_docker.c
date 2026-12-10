@@ -12,6 +12,7 @@
 
 #include "rg_docker.h"
 #include "rg_system.h"
+#include "libs/netplay/rg_coplay.h"
 
 #if defined(DOCKER_MODE_PIN)
 
@@ -106,6 +107,11 @@ static void save_resume_app(void)
 
 bool rg_docker_check_and_switch(void)
 {
+    /* CoPlay uses GPIO3 as SPI CS; it is not a dock request while a session
+     * is running. */
+    if (rg_coplay_busy())
+        return false;
+
     gpio_config_t io = {
         .pin_bit_mask = (1ULL << DOCKER_MODE_PIN),
         .mode = GPIO_MODE_INPUT,

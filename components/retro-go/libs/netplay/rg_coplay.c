@@ -43,7 +43,7 @@
 
 #define COPLAY_QUEUE_DEPTH          3
 #define COPLAY_TX_DEPTH             2
-#define COPLAY_TIMEOUT_MS           1000
+#define COPLAY_TIMEOUT_MS           3000
 #define COPLAY_HEADER_BYTES         8
 #define COPLAY_FRAME_HDR_BYTES      16
 #define COPLAY_PALETTE_BYTES        512
@@ -60,6 +60,14 @@
 // ---------------------------------------------------------------------------
 static bool coplay_initialized = false;
 static volatile bool coplay_connected = false;
+/* GPIO3 is both CoPlay CS and DOCKER_MODE_PIN.  While a session is active the
+ * dock monitor must not interpret CS activity as a dock request. */
+static volatile bool coplay_busy = false;
+
+bool rg_coplay_busy(void)
+{
+    return coplay_busy;
+}
 
 static spi_device_handle_t spi_host_handle;
 static spi_host_device_t spi_host = RG_NET_SPI_HOST;
@@ -98,6 +106,7 @@ static inline uint16_t swap16(uint16_t v)
 // DMA-capable bounce buffers for the client. The display surface may live in
 // PSRAM, and SPI slave DMA into PSRAM is not something we want to rely on.
 static uint8_t *client_tx_buf;
+static uint8_t *client_raw_buf;
 static uint8_t *client_rx_buf[COPLAY_QUEUE_DEPTH];
 static spi_slave_transaction_t client_trans[COPLAY_QUEUE_DEPTH];
 
@@ -188,6 +197,20 @@ static bool host_handshake(uint8_t *resp)
     return spi_device_transmit(spi_host_handle, &t) == ESP_OK;
 }
 
+static esp_err_t client_spi_xfer(spi_slave_transaction_t *t)
+{
+    esp_err_t ret = spi_slave_transmit(spi_host, t,
+                                       pdMS_TO_TICKS(COPLAY_TIMEOUT_MS));
+    if (ret != ESP_OK) {
+        /* A timed-out slave transaction remains queued.  Don't free/reinit the
+         * SPI slave here (repeated DMA realloc aborts in the heap allocator);
+         * mark the session dead and let deinit free it exactly once. */
+        RG_LOGW("coplay: slave timeout, ending session");
+        coplay_connected = false;
+    }
+    return ret;
+}
+
 static bool client_handshake(uint8_t *resp)
 {
     uint8_t tx[COPLAY_HEADER_BYTES] = {0};
@@ -199,7 +222,7 @@ static bool client_handshake(uint8_t *resp)
         .tx_buffer = tx,
         .rx_buffer = resp,
     };
-    return spi_slave_transmit(spi_host, &t, pdMS_TO_TICKS(COPLAY_TIMEOUT_MS)) == ESP_OK;
+    return client_spi_xfer(&t) == ESP_OK;
 }
 
 // ===========================================================================
@@ -211,6 +234,7 @@ void rg_coplay_host_init(void)
     if (coplay_initialized)
         return;
 
+    coplay_busy = true;
     usb_pins_release();
     host_frame_buf = rg_alloc(COPLAY_FRAME_SIZE, MEM_SLOW);
 
@@ -357,7 +381,7 @@ static void coplay_tx_task(void *arg)
                 // button would be dropped for one frame (P2 moves slower).
                 if (rx[2] == COPLAY_INPUT_MAGIC)
                     client_input_shared = (uint16_t)(rx[0] | ((uint16_t)rx[1] << 8));
-                rg_task_delay(2);
+                rg_task_delay(10);
                 send_frame_payload(host_tx_buf[req.idx], req.payload_size);
             } else {
                 RG_LOGE("coplay: frame header send failed");
@@ -387,7 +411,14 @@ void rg_coplay_send_surface(const rg_surface_t *surface, coplay_gamepad_t *clien
         (format & RG_PIXEL_FORMAT) == RG_PIXEL_888)
         return;
 
-    uint32_t payload_size = (uint32_t)w * h * bpp;
+    int stride = surface->stride;
+    if (stride < w * bpp)
+        stride = w * bpp;
+    uint32_t payload_size = (uint32_t)stride * h;
+    if (payload_size > COPLAY_FRAME_SIZE) {
+        stride = w * bpp;
+        payload_size = (uint32_t)w * h * bpp;
+    }
     if (payload_size > COPLAY_FRAME_SIZE)
         return;
 
@@ -400,6 +431,8 @@ void rg_coplay_send_surface(const rg_surface_t *surface, coplay_gamepad_t *clien
     hdr[5] = (uint8_t)((h >> 8) & 0xFF);
     hdr[6] = (uint8_t)format;
     hdr[7] = frame_seq++;
+    hdr[8] = (uint8_t)(stride & 0xFF);
+    hdr[9] = (uint8_t)((stride >> 8) & 0xFF);
 
     if ((format & RG_PIXEL_PALETTE) && surface->palette)
         memcpy(hdr + COPLAY_FRAME_HDR_BYTES, surface->palette, COPLAY_PALETTE_BYTES);
@@ -413,9 +446,12 @@ void rg_coplay_send_surface(const rg_surface_t *surface, coplay_gamepad_t *clien
 
         memcpy(host_tx_hdr[idx], hdr, sizeof(hdr));
         uint8_t *dst = host_tx_buf[idx];
-        if (surface->stride != w * bpp || surface->offset != 0) {
-            for (int y = 0; y < h; y++)
-                memcpy(dst + (size_t)y * w * bpp, src + (size_t)y * surface->stride, w * bpp);
+        if (stride != surface->stride || surface->offset != 0) {
+            for (int y = 0; y < h; y++) {
+                uint8_t *row = dst + (size_t)y * stride;
+                memset(row, 0, stride);
+                memcpy(row, src + (size_t)y * surface->stride, w * bpp);
+            }
         } else {
             memcpy(dst, src, payload_size);
         }
@@ -428,12 +464,15 @@ void rg_coplay_send_surface(const rg_surface_t *surface, coplay_gamepad_t *clien
 
     const uint8_t *payload = src;
 
-    if (surface->stride != w * bpp || surface->offset != 0) {
+    if (stride != surface->stride || surface->offset != 0) {
         if (!host_frame_buf)
             return;
         uint8_t *dst = host_frame_buf;
-        for (int y = 0; y < h; y++)
-            memcpy(dst + (size_t)y * w * bpp, src + (size_t)y * surface->stride, w * bpp);
+        for (int y = 0; y < h; y++) {
+            uint8_t *row = dst + (size_t)y * stride;
+            memset(row, 0, stride);
+            memcpy(row, src + (size_t)y * surface->stride, w * bpp);
+        }
         payload = host_frame_buf;
     }
 
@@ -459,7 +498,7 @@ void rg_coplay_send_surface(const rg_surface_t *surface, coplay_gamepad_t *clien
     // Let the client queue its first chunk transactions before we stream them.
     // The display task can preempt the client for a moment right after the
     // header, so leave a little more headroom than the bare minimum.
-    rg_task_delay(2);
+    rg_task_delay(10);
 
     send_frame_payload(payload, payload_size);
 
@@ -494,6 +533,7 @@ void rg_coplay_host_deinit(void)
 
     coplay_connected = false;
     coplay_initialized = false;
+    coplay_busy = false;
 
     if (host_tx_task) { vTaskDelete(host_tx_task); host_tx_task = NULL; }
     if (host_tx_queue) { vQueueDelete(host_tx_queue); host_tx_queue = NULL; }
@@ -530,6 +570,10 @@ static void client_buffers_free(void)
         free(client_tx_buf);
         client_tx_buf = NULL;
     }
+    if (client_raw_buf) {
+        free(client_raw_buf);
+        client_raw_buf = NULL;
+    }
     for (int i = 0; i < COPLAY_QUEUE_DEPTH; i++) {
         if (client_rx_buf[i]) {
             free(client_rx_buf[i]);
@@ -543,17 +587,20 @@ void rg_coplay_client_init(void)
     if (coplay_initialized)
         return;
 
+    coplay_busy = true;
     usb_pins_release();
 
     client_tx_buf = heap_caps_calloc(1, COPLAY_CHUNK_SIZE,
                                      MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    client_raw_buf = heap_caps_malloc(COPLAY_FRAME_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     for (int i = 0; i < COPLAY_QUEUE_DEPTH; i++)
         client_rx_buf[i] = heap_caps_calloc(1, COPLAY_CHUNK_SIZE,
                                             MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
 
-    if (!client_tx_buf || !client_rx_buf[0] || !client_rx_buf[1] || !client_rx_buf[2]) {
+    if (!client_tx_buf || !client_raw_buf || !client_rx_buf[0] || !client_rx_buf[1] || !client_rx_buf[2]) {
         RG_LOGE("coplay: out of DMA memory");
         client_buffers_free();
+        coplay_busy = false;
         return;
     }
 
@@ -609,6 +656,9 @@ bool rg_coplay_wait_for_host(int timeout_ms)
                 RG_LOGI("coplay: host connected");
                 return true;
             }
+            /* A failed handshake leaves a slave transaction queued; return so
+             * client_run() deinitializes instead of retrying into an assert. */
+            return false;
         }
         rg_task_delay(5);
     }
@@ -633,7 +683,7 @@ bool rg_coplay_recv_frame(uint16_t *frame_buffer, int max_size,
     // sending a chunk we may capture chunk bytes; try again until the next
     // header arrives.
     bool got_header = false;
-    int64_t deadline = rg_system_timer() + (int64_t)2000 * 1000;
+    int64_t deadline = rg_system_timer() + (int64_t)5000 * 1000;
 
     while (rg_system_timer() < deadline) {
         spi_slave_transaction_t t = {
@@ -642,9 +692,10 @@ bool rg_coplay_recv_frame(uint16_t *frame_buffer, int max_size,
             .rx_buffer = hdr,
         };
 
-        if (spi_slave_transmit(spi_host, &t, pdMS_TO_TICKS(COPLAY_TIMEOUT_MS)) != ESP_OK) {
+        if (client_spi_xfer(&t) != ESP_OK) {
             RG_LOGE("coplay: header timeout");
-            coplay_connected = false;
+            /* Keep the session alive: the host may simply not have produced a
+             * frame yet. rg_coplay_client_run() will retry while HS is active. */
             return false;
         }
 
@@ -656,7 +707,6 @@ bool rg_coplay_recv_frame(uint16_t *frame_buffer, int max_size,
 
     if (!got_header) {
         RG_LOGE("coplay: no valid frame header");
-        coplay_connected = false;
         return false;
     }
 
@@ -685,7 +735,14 @@ bool rg_coplay_recv_frame(uint16_t *frame_buffer, int max_size,
         return false;
     }
 
-    uint32_t payload_size = (uint32_t)w * h * bpp;
+    int stride = hdr[8] | ((int)hdr[9] << 8);
+    if (stride < w * bpp)
+        stride = w * bpp;
+    uint32_t payload_size = (uint32_t)stride * h;
+    if (payload_size > COPLAY_FRAME_SIZE) {
+        RG_LOGE("coplay: payload too big (%ld)", (long)payload_size);
+        return false;
+    }
 
     if (bpp == 1) {
         uint16_t palette[256];
@@ -700,56 +757,42 @@ bool rg_coplay_recv_frame(uint16_t *frame_buffer, int max_size,
     client_tx_buf[1] = tx[1];
 
     uint32_t nchunks = (payload_size + COPLAY_CHUNK_SIZE - 1) / COPLAY_CHUNK_SIZE;
-    uint32_t queued = 0;
 
+    /* Keep transactions strictly one-at-a-time.  Queuing several chunks makes
+     * spi_slave_transmit() assert when a queued transaction completes before
+     * the header transaction it just queued. */
     for (uint32_t i = 0; i < nchunks; i++) {
-        while (queued < nchunks && queued < i + COPLAY_QUEUE_DEPTH) {
-            uint32_t slot = queued % COPLAY_QUEUE_DEPTH;
-            uint32_t off = queued * COPLAY_CHUNK_SIZE;
-            uint32_t len = payload_size - off;
-            if (len > COPLAY_CHUNK_SIZE)
-                len = COPLAY_CHUNK_SIZE;
-
-            memset(&client_trans[slot], 0, sizeof(client_trans[slot]));
-            client_trans[slot].length = len * 8;
-            client_trans[slot].tx_buffer = client_tx_buf;
-            client_trans[slot].rx_buffer = client_rx_buf[slot];
-
-            if (spi_slave_queue_trans(spi_host, &client_trans[slot],
-                                      pdMS_TO_TICKS(COPLAY_TIMEOUT_MS)) != ESP_OK) {
-                RG_LOGE("coplay: queue failed at chunk %ld", (long)queued);
-                coplay_connected = false;
-                return false;
-            }
-            queued++;
-        }
-
-        spi_slave_transaction_t *done = NULL;
-        if (spi_slave_get_trans_result(spi_host, &done,
-                                       pdMS_TO_TICKS(COPLAY_TIMEOUT_MS)) != ESP_OK) {
-            RG_LOGE("coplay: chunk timeout at %ld", (long)i);
-            coplay_connected = false;
-            return false;
-        }
-
-        uint32_t slot = i % COPLAY_QUEUE_DEPTH;
         uint32_t off = i * COPLAY_CHUNK_SIZE;
         uint32_t len = payload_size - off;
         if (len > COPLAY_CHUNK_SIZE)
             len = COPLAY_CHUNK_SIZE;
 
+        spi_slave_transaction_t t = {
+            .length = len * 8,
+            .tx_buffer = client_tx_buf,
+            .rx_buffer = client_rx_buf[0],
+        };
+
+        if (client_spi_xfer(&t) != ESP_OK) {
+            RG_LOGE("coplay: chunk timeout at %ld", (long)i);
+            return false;
+        }
+
+        memcpy(client_raw_buf + off, client_rx_buf[0], len);
+    }
+
+    for (int y = 0; y < h; y++) {
+        const uint8_t *src = client_raw_buf + (size_t)y * stride;
+        uint16_t *dst = frame_buffer + (size_t)y * w;
         if (bpp == 1) {
-            const uint8_t *src = client_rx_buf[slot];
-            uint16_t *dst = frame_buffer + off;
-            for (uint32_t j = 0; j < len; j++)
-                dst[j] = client_palette[src[j]];
+            for (int x = 0; x < w; x++)
+                dst[x] = client_palette[src[x]];
         } else if (format == RG_PIXEL_565_BE) {
-            const uint16_t *src = (const uint16_t *)client_rx_buf[slot];
-            uint16_t *dst = frame_buffer + off / 2;
-            for (uint32_t j = 0; j < len / 2; j++)
-                dst[j] = swap16(src[j]);
+            const uint16_t *s16 = (const uint16_t *)src;
+            for (int x = 0; x < w; x++)
+                dst[x] = swap16(s16[x]);
         } else {
-            memcpy(frame_buffer + off / 2, client_rx_buf[slot], len);
+            memcpy(dst, src, (size_t)w * 2);
         }
     }
 
@@ -770,6 +813,7 @@ void rg_coplay_client_deinit(void)
 
     coplay_connected = false;
     coplay_initialized = false;
+    coplay_busy = false;
 
     spi_slave_free(spi_host);
     client_buffers_free();
@@ -824,7 +868,7 @@ void rg_coplay_client_run(void)
             host_found = true;
             break;
         }
-        if (rg_input_read_gamepad() & RG_KEY_B)
+        if (rg_input_read_gamepad() & (RG_KEY_B | RG_KEY_MENU | RG_KEY_OPTION))
             break;
     }
 
@@ -837,18 +881,28 @@ void rg_coplay_client_run(void)
         return;
     }
 
-    rg_display_clear(C_BLACK);
-    rg_gui_draw_message("CoPlay Client\n\nConnected!");
-    rg_task_delay(500);
-
+    /* Do NOT clear/draw/delay here: the host may already be sending its first
+     * frame header.  Missing that header makes every following 528-byte
+     * transaction land inside a payload chunk, so the client would print
+     * "no valid frame header" forever and stay on the Connected screen. */
     int rx_index = 0;
     while (coplay_connected) {
         int rx_w = 0, rx_h = 0;
         rg_surface_t *surface = surfaces[rx_index];
 
+        /* Don't overwrite a surface while the display task is still consuming
+         * a previous submit; otherwise a late row can appear shifted. */
+        while (rg_display_is_busy())
+            rg_task_delay(1);
+
         if (!rg_coplay_recv_frame((uint16_t *)surface->data, COPLAY_FRAME_SIZE,
                                   &rx_w, &rx_h)) {
-            break;
+            /* RG_NET_HS is a transaction strobe, not a "connected" level: the
+             * host drops it between frames.  Do not treat that as a disconnect. */
+            if (rg_input_read_gamepad() & (RG_KEY_B | RG_KEY_START | RG_KEY_MENU | RG_KEY_OPTION))
+                break;
+            rg_task_delay(10);
+            continue;
         }
 
         if (rx_w != surface->width || rx_h != surface->height) {
@@ -866,7 +920,8 @@ void rg_coplay_client_run(void)
         coplay_gamepad_t gamepad = (coplay_gamepad_t)rg_input_read_gamepad();
         rg_coplay_send_input(gamepad);
 
-        if ((gamepad & RG_KEY_B) && (gamepad & RG_KEY_START)) {
+        if ((gamepad & (RG_KEY_MENU | RG_KEY_OPTION)) ||
+            ((gamepad & RG_KEY_B) && (gamepad & RG_KEY_START))) {
             RG_LOGI("coplay: client exit requested");
             break;
         }
@@ -907,7 +962,7 @@ void rg_coplay_host_start(void)
             connected = true;
             break;
         }
-        if (rg_input_read_gamepad() & RG_KEY_B)
+        if (rg_input_read_gamepad() & (RG_KEY_B | RG_KEY_MENU | RG_KEY_OPTION))
             break;
     }
 
@@ -920,12 +975,16 @@ void rg_coplay_host_start(void)
 
     rg_display_clear(C_BLACK);
     rg_gui_draw_message("CoPlay Host\n\nClient connected!\n\nP2 Ready!");
+    /* Keep the host quiet until the client has queued its first header
+     * transaction; otherwise the header is lost and the client reads chunks
+     * forever as "no valid frame header". */
     rg_task_delay(1000);
 }
 
 #else // !defined(RG_NET_SPI_HOST)
 
 // Stub implementations when no SPI host configured
+bool rg_coplay_busy(void) { return false; }
 void rg_coplay_host_init(void) {}
 bool rg_coplay_wait_for_client(int timeout_ms) { return false; }
 void rg_coplay_send_frame(uint16_t *frame_buffer, int width, int height, coplay_gamepad_t *client_input) {}

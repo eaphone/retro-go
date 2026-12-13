@@ -547,6 +547,8 @@ static void audio_tick(rg_surface_t *surface, audio_source_t *source, const char
 
         if (pressed & (RG_KEY_A | RG_KEY_START)) {
             ui->paused = !ui->paused;
+            /* Stop the I2S DMA from repeating the last buffer while paused. */
+            rg_audio_set_mute(ui->paused);
             audio_set_toast(ui, now, ui->paused ? "Paused" : "Playing");
             force_redraw = true;
         }
@@ -774,6 +776,7 @@ int media_play_audio(rg_surface_t *surface, const char *path)
     audio_mp3_decoder_close(&source);
     if (source.file)
         fclose(source.file);
+    rg_audio_set_mute(false);
     rg_audio_deinit();
 
     if (result != 0 && !ui.exit_requested)

@@ -702,6 +702,8 @@ static int mjpeg_play(const char *filepath)
         if (pressed & (RG_KEY_A | RG_KEY_START)) {
             ui.paused = !ui.paused;
             audio_playback.paused = ui.paused;
+            /* Stop the I2S DMA from repeating the last buffer while paused. */
+            rg_audio_set_mute(ui.paused);
             if (ui.paused) {
                 ui.pause_started_at = now;
                 set_player_toast(&ui, now, "Paused");
@@ -931,6 +933,7 @@ static int mjpeg_play(const char *filepath)
 
     stop_audio_task(&audio_playback);
     close_mp3_decoder(&audio_playback);
+    rg_audio_set_mute(false);
     rg_audio_deinit();
     free(work_buf);
     free(frame_buf);

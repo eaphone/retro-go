@@ -126,12 +126,12 @@ void player_format_time(char *buffer, size_t size, uint64_t seconds)
     uint64_t minutes = (seconds / 60U) % 60U;
     uint64_t secs = seconds % 60U;
     if (hours) {
-        snprintf(buffer, size, "%02llu:%02llu:%02llu",
-                 (unsigned long long)hours, (unsigned long long)minutes,
-                 (unsigned long long)secs);
+        snprintf(buffer, size, "%02lu:%02lu:%02lu",
+                 (unsigned long)hours, (unsigned long)minutes,
+                 (unsigned long)secs);
     } else {
-        snprintf(buffer, size, "%02llu:%02llu", (unsigned long long)minutes,
-                 (unsigned long long)secs);
+        snprintf(buffer, size, "%02lu:%02lu", (unsigned long)minutes,
+                 (unsigned long)secs);
     }
 }
 

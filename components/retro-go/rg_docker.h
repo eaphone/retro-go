@@ -23,6 +23,11 @@ bool rg_docker_check_and_switch(void);
  * skips its own dock/undock monitor. */
 void rg_docker_set_manual_aiagent(bool manual);
 
+/* CoPlay owns GPIO3 (CS == DOCKER_MODE_PIN).  After a CoPlay session CS idles
+ * high, which must not be mistaken for a dock.  Ignore dock detection until
+ * the pin has been seen low again (real undock), then resume normally. */
+void rg_docker_ignore_dock_until_low(void);
+
 /* Live pin debug screen (debug menu). Exits on B. */
 void rg_docker_debug_run(void);
 

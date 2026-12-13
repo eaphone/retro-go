@@ -17,6 +17,7 @@
 
 #include "rg_system.h"
 #include "rg_coplay.h"
+#include "rg_docker.h"
 #include "rg_display.h"
 #include "rg_input.h"
 #include "sdkconfig.h"
@@ -534,6 +535,9 @@ void rg_coplay_host_deinit(void)
     coplay_connected = false;
     coplay_initialized = false;
     coplay_busy = false;
+#ifdef DOCKER_MODE_PIN
+    rg_docker_ignore_dock_until_low();
+#endif
 
     if (host_tx_task) { vTaskDelete(host_tx_task); host_tx_task = NULL; }
     if (host_tx_queue) { vQueueDelete(host_tx_queue); host_tx_queue = NULL; }
@@ -814,6 +818,9 @@ void rg_coplay_client_deinit(void)
     coplay_connected = false;
     coplay_initialized = false;
     coplay_busy = false;
+#ifdef DOCKER_MODE_PIN
+    rg_docker_ignore_dock_until_low();
+#endif
 
     spi_slave_free(spi_host);
     client_buffers_free();
@@ -839,17 +846,19 @@ void rg_coplay_client_run(void)
         return;
     }
 
-    // Double buffering: the display task may still be reading the previous
-    // frame while the next one is received. Alternating surfaces prevents the
-    // slave DMA from overwriting pixels that are being scanned out.
-    rg_surface_t *surfaces[2] = {
+    // Triple buffering: the display task can lag behind reception for a frame
+    // or two. Two surfaces let it overwrite one still being scanned out, which
+    // shows up as a few randomly shifted rows. Three gives enough slack.
+    rg_surface_t *surfaces[3] = {
+        rg_surface_create(COPLAY_FRAME_WIDTH, COPLAY_FRAME_HEIGHT, RG_PIXEL_565_LE, MEM_SLOW),
         rg_surface_create(COPLAY_FRAME_WIDTH, COPLAY_FRAME_HEIGHT, RG_PIXEL_565_LE, MEM_SLOW),
         rg_surface_create(COPLAY_FRAME_WIDTH, COPLAY_FRAME_HEIGHT, RG_PIXEL_565_LE, MEM_SLOW),
     };
-    if (!surfaces[0] || !surfaces[1]) {
+    if (!surfaces[0] || !surfaces[1] || !surfaces[2]) {
         rg_gui_draw_message("CoPlay Client\n\nOut of memory!");
         if (surfaces[0]) rg_surface_free(surfaces[0]);
         if (surfaces[1]) rg_surface_free(surfaces[1]);
+        if (surfaces[2]) rg_surface_free(surfaces[2]);
         rg_coplay_client_deinit();
         rg_task_delay(2000);
         return;
@@ -877,6 +886,7 @@ void rg_coplay_client_run(void)
         rg_task_delay(1500);
         rg_surface_free(surfaces[0]);
         rg_surface_free(surfaces[1]);
+        rg_surface_free(surfaces[2]);
         rg_coplay_client_deinit();
         return;
     }
@@ -915,7 +925,7 @@ void rg_coplay_client_run(void)
         }
 
         rg_display_submit(surface, 0);
-        rx_index ^= 1;
+        rx_index = (rx_index + 1) % 3;
 
         coplay_gamepad_t gamepad = (coplay_gamepad_t)rg_input_read_gamepad();
         rg_coplay_send_input(gamepad);
@@ -932,6 +942,7 @@ void rg_coplay_client_run(void)
 
     rg_surface_free(surfaces[0]);
     rg_surface_free(surfaces[1]);
+    rg_surface_free(surfaces[2]);
     rg_coplay_client_deinit();
 }
 

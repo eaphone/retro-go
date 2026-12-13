@@ -105,6 +105,13 @@ static void save_resume_app(void)
     }
 }
 
+static volatile bool s_ignore_dock_until_low;
+
+void rg_docker_ignore_dock_until_low(void)
+{
+    s_ignore_dock_until_low = true;
+}
+
 bool rg_docker_check_and_switch(void)
 {
     /* CoPlay uses GPIO3 as SPI CS; it is not a dock request while a session
@@ -120,6 +127,14 @@ bool rg_docker_check_and_switch(void)
     };
     gpio_config(&io);
     rg_task_delay(5);
+
+    /* GPIO3 idles high after CoPlay (CS). Keep ignoring it until a real
+     * undock is seen (low), then resume normal dock detection. */
+    if (s_ignore_dock_until_low) {
+        if (gpio_get_level(DOCKER_MODE_PIN) == 0)
+            s_ignore_dock_until_low = false;
+        return false;
+    }
 
     if (gpio_get_level(DOCKER_MODE_PIN) == 0)
         return false;

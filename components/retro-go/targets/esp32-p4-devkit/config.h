@@ -13,7 +13,7 @@
  * Status LED                                                               *
  ****************************************************************************/
 #define RG_LED_DRIVER               1   // 1 = GPIO
-#define RG_GPIO_LED                 GPIO_NUM_NC
+// #define RG_GPIO_LED                 GPIO_NUM_NC
 // #define RG_GPIO_LED_INVERT          // Uncomment if the LED is active LOW
 
 
@@ -101,30 +101,22 @@
  *  0x20 / 0x21   INVOFF / INVON. Use 0x21 if the picture is a photo negative.
  *  0x36 MADCTL   0x60 = MX+MV.  Use 0xE0 (adds MY) if the image is upside down.
  */
-#define RG_SCREEN_INIT()                                                                                         \
-    /* Full vendor sequence for TK024F3036 (ST7789S). Ported from the vendor demo */                             \
-    /* ESP32S3_TK024F3036_LVGL_9.2.0/components/LCD_TK024F3036/LCD_TK024F3036.c.  */                             \
-    /* The old sequence only set MADCTL/COLMOD, so VCOM, gate voltages, VRH/VDV  */                              \
-    /* and both gamma tables stayed at their power-on defaults: dull, washed out. */                             \
-    rg_task_delay(120);                                                                                          \
-    ILI9341_CMD(0x11);                               /* Sleep out */                                             \
-    rg_task_delay(120);                                                                                          \
-    ILI9341_CMD(0x36, 0x60);                         /* MADCTL: MX=1,MV=1, RGB order (|0x08 = BGR) */            \
-    ILI9341_CMD(0x3A, 0x55);                         /* COLMOD: 16bit RGB565 */                                  \
-    ILI9341_CMD(0xB0, 0x00, 0xF0);                   /* RAMCTRL: big-endian RGB565 */                            \
-    ILI9341_CMD(0xB2, 0x1F, 0x1F, 0x00, 0x33, 0x33); /* PORCTRL */                                               \
-    ILI9341_CMD(0xB7, 0x12);                         /* GATE: VGH=12.54V, VGL=-8.23V */                          \
-    ILI9341_CMD(0xBB, 0x66);                         /* VCOM */                                                  \
-    ILI9341_CMD(0xC0, 0x2C);                         /* LCMCTRL */                                               \
-    ILI9341_CMD(0xC2, 0x01);                         /* VDVVRHEN */                                              \
-    ILI9341_CMD(0xC3, 0x15);                         /* VRHS 4.6V  <- contrast knob */                           \
-    ILI9341_CMD(0xC4, 0x20);                         /* VDVS 0V */                                               \
-    ILI9341_CMD(0xC6, 0x13);                         /* FRCTRL2 */                                               \
-    ILI9341_CMD(0xD0, 0xA4, 0xA1);                   /* PWCTRL1    <- contrast knob */                           \
-    ILI9341_CMD(0xD6, 0xA1);                         /* gate output GND while asleep */                          \
-    ILI9341_CMD(0xE0, 0xF0, 0x06, 0x0D, 0x0B, 0x0A, 0x07, 0x2E, 0x43, 0x45, 0x38, 0x14, 0x13, 0x25, 0x29);  /* gamma + */ \
-    ILI9341_CMD(0xE1, 0xF0, 0x07, 0x0A, 0x08, 0x07, 0x23, 0x2E, 0x33, 0x44, 0x3A, 0x16, 0x17, 0x26, 0x2C);  /* gamma - */ \
-    ILI9341_CMD(0x20);                               /* INVOFF (use 0x21 for a negative image) */                \
+#define RG_SCREEN_INIT()                                                                                             \
+    rg_task_delay(120);                                                                                              \
+    /* Sleep Out (0x11) */                                                                                           \
+    ILI9341_CMD(0x11);                                                                                               \
+    rg_task_delay(120);                                                                                              \
+    /* MADCTL (0x36) - MY=1, MX=1, MV=1, BGR=1 (180deg rotate, BGR order) */                                       \
+    ILI9341_CMD(0x36, 0x60);                                                                                        \
+    /* COLMOD (0x3A) - 16-bit RGB565 */                                                                             \
+    ILI9341_CMD(0x3A, 0x05);                                                                                        \
+    /* RAMCTRL (0xB0) - set big-endian RGB565 */                                                                 \
+    ILI9341_CMD(0xB0, 0x00, 0xF0);                                                                                  \
+    /* Gamma curve selected */                                                                                       \
+    ILI9341_CMD(0x26, 0x01);                                                                                       \
+    ILI9341_CMD(0x20, 0x00);                                                                                        \
+    ILI9341_CMD(0x13, 0x00);                                                                                        \
+    /* Power Control VRH[5:0] */                                                                                    \
     rg_task_delay(50);
 
 // #define RG_GPIO_LCD_BCKL_INVERT  // Uncomment if the LED is active LOW
@@ -154,7 +146,7 @@
 #define RG_BATTERY_DRIVER           1  
 #define RG_BATTERY_ADC_UNIT         ADC_UNIT_2
 #define RG_BATTERY_ADC_CHANNEL      ADC_CHANNEL_3
-#define RG_BATTERY_KEY              GPIO_NUM_NC
+// #define RG_BATTERY_KEY              GPIO_NUM_NC
 #define RG_BATTERY_CALC_PERCENT(raw) (((raw) - 3200.f) / (3900.f - 3200.f) * 100.f)
 #define RG_BATTERY_CALC_VOLTAGE(raw) ((raw) * 0.001f)
 

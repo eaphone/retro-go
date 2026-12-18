@@ -390,8 +390,10 @@ static void platform_init(void)
         gpio_set_level(RG_GPIO_SDSPI_CS, 1);
     #endif
     #ifdef RG_GPIO_LED
-        gpio_set_direction(RG_GPIO_LED, GPIO_MODE_OUTPUT);
-        gpio_set_level(RG_GPIO_LED, 0);
+        if (RG_GPIO_LED >= 0) {
+            gpio_set_direction(RG_GPIO_LED, GPIO_MODE_OUTPUT);
+            gpio_set_level(RG_GPIO_LED, 0);
+        }
     #endif
 #elif defined(RG_TARGET_SDL2)
     freopen("stdout.txt", "w", stdout);
